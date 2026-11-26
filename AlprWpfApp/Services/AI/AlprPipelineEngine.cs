@@ -59,6 +59,7 @@ namespace AlprWpfApp.Services.AI
             else
             {
                 var allDetectedBoxes = new List<PlateDetectionBox>();
+                var outsideRoiBoxes = new List<PlateDetectionBox>();
 
                 // Stream 1: Chạy YOLOv8 trên toàn cảnh Full Frame (bắt xe ở cự ly gần/trung bình)
                 var fullDetections = _yoloDetector.Detect(inputFrame, confThreshold);
@@ -75,6 +76,11 @@ namespace AlprWpfApp.Services.AI
                     if (isInsideRoi)
                     {
                         allDetectedBoxes.Add(det);
+                    }
+                    else
+                    {
+                        // Ứng viên dự phòng ngoài ROI (biển xe máy có thể nằm lệch vùng cân)
+                        outsideRoiBoxes.Add(det);
                     }
                 }
 
@@ -198,6 +204,13 @@ namespace AlprWpfApp.Services.AI
                             });
                         }
                     }
+                }
+
+                // R4: Nếu không có box nào trong ScaleRoi, dùng các detection ngoài ROI làm ứng viên dự phòng.
+                // Ưu tiên tuyệt đối box trong ROI khi có; Gatekeeper TCVN + blacklist phía sau vẫn lọc nhiễu.
+                if (allDetectedBoxes.Count == 0 && outsideRoiBoxes.Count > 0)
+                {
+                    allDetectedBoxes.AddRange(outsideRoiBoxes.Where(b => b.Confidence >= 0.20f));
                 }
 
                 // Hợp nhất (Merge & NMS) các detection từ cả 2 luồng
@@ -342,9 +355,19 @@ namespace AlprWpfApp.Services.AI
 
                     if (cropRatio > 1.8f)
                     {
-                        // Khóa cứng: Biển dài 1 dòng (aspectRatio > 1.8) luôn luôn là Ô tô tại Việt Nam
-                        detectedVehicleType = "Ô tô";
-                        detectedPlateColor = PlatePostProcessor.DetectPlateColor(safeCrop, detectedVehicleType, cleanPlate);
+                        // Biển dài 1 dòng mặc định là Ô tô, nhưng nhường quyền cho chữ ký biển xe máy 2 dòng
+                        // bị pad rộng ('99-E1 222.68' có thể có ratio > 1.8 sau khi mở lề bounding box).
+                        string ratioVehicleType = PlatePostProcessor.DetectVehicleType(cleanPlate, cropRatio, line1);
+                        if (string.Equals(ratioVehicleType, "Xe máy", StringComparison.OrdinalIgnoreCase))
+                        {
+                            detectedVehicleType = "Xe máy";
+                            detectedPlateColor = "Trắng";
+                        }
+                        else
+                        {
+                            detectedVehicleType = "Ô tô";
+                            detectedPlateColor = PlatePostProcessor.DetectPlateColor(safeCrop, detectedVehicleType, cleanPlate);
+                        }
                     }
                     else
                     {

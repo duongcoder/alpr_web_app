@@ -15,9 +15,29 @@ namespace AlprSdk.Engine
     {
         private static readonly Regex CleanRegex = new(@"[^A-Z0-9Đ]", RegexOptions.Compiled);
         private static readonly Regex StrictPlateRegex = new(@"^\d{2}[A-ZĐ]{1,2}\d{4,5}$", RegexOptions.Compiled);
-        public static readonly HashSet<string> ValidTwoLetterSeries = new(StringComparer.OrdinalIgnoreCase)
+        /// <summary>
+        /// Sê-ri 2 chữ cái đặc biệt của Ô TÔ (liên doanh/ngoại giao/quân đội...):
+        /// LD, DA, MK, KT, NG, QT, CV, NN, CD, TD, HC.
+        /// Dùng để PHÂN BIỆT ô tô 2 chữ cái với xe máy định danh 2 chữ cái.
+        /// </summary>
+        public static readonly HashSet<string> ValidCarTwoLetterSeries = new(StringComparer.OrdinalIgnoreCase)
         {
             "LD", "DA", "MK", "KT", "NG", "QT", "CV", "NN", "CD", "TD", "HC"
+        };
+
+        /// <summary>
+        /// Toàn bộ sê-ri 2 chữ cái hợp lệ:
+        /// - Ô tô đặc biệt: LD, DA, MK, KT, NG, QT, CV, NN, CD, TD, HC.
+        /// - Xe máy định danh theo Thông tư 24/2023/TT-BCA: AL..YL và AT..YT (vd: 29-AL, 30-AT, 99-BL).
+        /// </summary>
+        public static readonly HashSet<string> ValidTwoLetterSeries = new(StringComparer.OrdinalIgnoreCase)
+        {
+            // Ô tô đặc biệt
+            "LD", "DA", "MK", "KT", "NG", "QT", "CV", "NN", "CD", "TD", "HC",
+            // Xe máy định danh: <chữ cái>L
+            "AL", "BL", "CL", "DL", "EL", "FL", "GL", "HL", "KL", "ML", "NL", "PL", "SL", "TL", "UL", "VL", "XL", "YL",
+            // Xe máy định danh: <chữ cái>T
+            "AT", "BT", "CT", "DT", "ET", "FT", "GT", "HT", "KT", "MT", "NT", "PT", "ST", "TT", "UT", "VT", "XT", "YT"
         };
 
         public static readonly HashSet<string> ValidElectricSeries = new(StringComparer.OrdinalIgnoreCase)
@@ -138,6 +158,29 @@ namespace AlprSdk.Engine
                 'P' or 'q' => '9',
                 _ => '0'
             };
+        }
+
+        /// <summary>
+        /// Kiểm tra ký tự có phải biến thể quang học của chữ số '1' (I, L, T, J) hay không.
+        /// Dùng để khôi phục sê-ri dạng "1 chữ cái + 1 chữ số" khi OCR đọc nhầm số '1'
+        /// thành chữ cái (vd: '99-EI', '99-EL', '99-ET' -> '99-E1').
+        /// </summary>
+        public static bool IsDigitConfusableAsOne(char c)
+        {
+            char u = char.ToUpperInvariant(c);
+            return u == 'I' || u == 'L' || u == 'T' || u == 'J';
+        }
+
+        /// <summary>
+        /// Phát hiện nhiễu chữ thường (l, i, j) do OCR trả về thay vì chữ số '1' trong sê-ri.
+        /// Chữ 'l' thường chỉ xuất hiện khi mô hình đọc nhầm số '1', không phải chữ 'L' in hoa của biển định danh.
+        /// </summary>
+        private static bool HasLowercaseSeriesNoise(string rawPrefix)
+        {
+            if (string.IsNullOrEmpty(rawPrefix))
+                return false;
+
+            return rawPrefix.IndexOf('l') >= 0 || rawPrefix.IndexOf('i') >= 0 || rawPrefix.IndexOf('j') >= 0;
         }
 
         /// <summary>
@@ -353,7 +396,22 @@ namespace AlprSdk.Engine
                 // GỠ BỎ HOÀN TOÀN quy tắc ép 'G' -> '6'. Nếu 2 ký tự sau mã tỉnh đều là chữ cái hợp lệ, GIỮ NGUYÊN 100% cả 2 chữ cái.
                 if (char.IsLetter(c3) || c3 == 'Đ' || c3 == 'đ')
                 {
-                    return $"{d0}{d1}{s2}{char.ToUpperInvariant(c3)}";
+                    char s3 = char.ToUpperInvariant(c3);
+                    string twoLetters = $"{s2}{s3}";
+                    bool isKnownTwoLetterSeries = ValidTwoLetterSeries.Contains(twoLetters) || ValidElectricSeries.Contains(twoLetters);
+
+                    // Nhóm nhầm lẫn cao (I, J, 'l' thường, '|'): ánh xạ sang '1' khi cặp sê-ri không thuộc danh mục hợp lệ.
+                    // Nhóm L/T IN HOA của biển định danh mới (29-AL, 30-AT, 99-BL): CHỈ ánh xạ khi cặp sê-ri không hợp lệ
+                    // hoặc chuỗi thô có chữ thường (l/i/j) do OCR trả về thay vì số '1'.
+                    bool mustMapToDigit = (!isKnownTwoLetterSeries && IsDigitConfusableAsOne(s3))
+                                          || ((s3 == 'L' || s3 == 'T') && HasLowercaseSeriesNoise(rawPrefix));
+
+                    if (mustMapToDigit)
+                    {
+                        return $"{d0}{d1}{s2}{MapCharToDigit(s3)}";
+                    }
+
+                    return $"{d0}{d1}{s2}{s3}";
                 }
 
                 // Cấu trúc 2: Sê-ri 1 chữ cái + 1 chữ số (^\d{2}[A-ZĐ]\d$) -> Áp dụng cho '29-G1', '30-L7', '49-K1', '20-H1', '36-M1'...
@@ -379,6 +437,13 @@ namespace AlprSdk.Engine
 
             // Cứu ca rụng số: Nếu tiền tố có 3 ký tự kết thúc bằng chữ 'G' (như '29G') trên biển xe máy, khôi phục '29G1'
             if (s2 == 'G' && (clean.Length == 3 && (rawPrefix.Contains('-') || rawPrefix.ToUpperInvariant().Contains("29G"))))
+            {
+                return $"{d0}{d1}{s2}1";
+            }
+
+            // Ký tự '|' bị chèn vào vị trí ký tự thứ 4 của sê-ri ('99-E|') là nhiễu chắc chắn -> khôi phục '1'.
+            // Chỉ áp dụng khi có dấu '-' ngay sau mã tỉnh để không ảnh hưởng tiền tố ô tô ('20H|' giữ nguyên '20H').
+            if (clean.Length == 3 && rawPrefix.IndexOf('|') >= 0 && Regex.IsMatch(rawPrefix, @"^\s*\d{2}\s*-\s*[A-ZĐ]"))
             {
                 return $"{d0}{d1}{s2}1";
             }
@@ -574,6 +639,20 @@ namespace AlprSdk.Engine
                 if (char.IsLetter(c3) || c3 == 'Đ' || c3 == 'đ')
                 {
                     char s3 = char.ToUpperInvariant(c3);
+                    string twoLetters = $"{s2}{s3}";
+                    bool isKnownTwoLetterSeries = ValidTwoLetterSeries.Contains(twoLetters) || ValidElectricSeries.Contains(twoLetters);
+
+                    // Nhóm nhầm lẫn cao (I, J, 'l' thường, '|'): ánh xạ sang '1' khi cặp sê-ri không thuộc danh mục hợp lệ.
+                    // Nhóm L/T IN HOA của biển định danh mới (29-AL, 30-AT, 99-BL): CHỈ ánh xạ khi cặp sê-ri không hợp lệ
+                    // hoặc chuỗi thô có chữ thường (l/i/j) do OCR trả về thay vì số '1'.
+                    bool mustMapToDigit = (!isKnownTwoLetterSeries && IsDigitConfusableAsOne(s3))
+                                          || ((s3 == 'L' || s3 == 'T') && HasLowercaseSeriesNoise(rawPrefix));
+
+                    if (mustMapToDigit)
+                    {
+                        return $"{d0}{d1}{s2}{MapCharToDigit(s3)}";
+                    }
+
                     return $"{d0}{d1}{s2}{s3}";
                 }
 
@@ -590,6 +669,23 @@ namespace AlprSdk.Engine
 
             // Cứu ca rụng số: Nếu tiền tố có 3 ký tự kết thúc bằng chữ 'G' (như '29G') trên biển xe máy (có dấu '-' hoặc là '29G'), tự động khôi phục số phân vùng mặc định '1' -> '29G1'.
             if (s2 == 'G' && (rawPrefix.Contains('-') || rawPrefix.ToUpperInvariant().Contains("29G")))
+            {
+                return $"{d0}{d1}{s2}1";
+            }
+
+            // Cứu ca rụng ký tự thứ 4 (số phân vùng sê-ri) khi dòng 1 có dấu '-' NGAY SAU mã tỉnh ('99-E', '99-E-')
+            // và dòng 2 đúng cụm 5 số TCVN ('222.68'): khôi phục số phân vùng mặc định '1' -> '99E1'.
+            // Không áp dụng cho sê-ri xe tải C/H/G để bảo toàn tuyệt đối 20C, 20H, 30C.
+            if (s2 != 'C' && s2 != 'H' && s2 != 'G' &&
+                Regex.IsMatch(rawPrefix, @"^\s*\d{2}\s*-\s*[A-ZĐ]") &&
+                !string.IsNullOrWhiteSpace(line2) &&
+                Regex.IsMatch(Regex.Replace(line2, @"[^\d]", ""), @"^\d{5}$"))
+            {
+                return $"{d0}{d1}{s2}1";
+            }
+
+            // Ký tự '|' bị chèn vào vị trí ký tự thứ 4 của sê-ri ('99-E|') là nhiễu chắc chắn -> khôi phục '1'.
+            if (clean.Length == 3 && rawPrefix.IndexOf('|') >= 0 && Regex.IsMatch(rawPrefix, @"^\s*\d{2}\s*-\s*[A-ZĐ]"))
             {
                 return $"{d0}{d1}{s2}1";
             }
@@ -1048,8 +1144,16 @@ namespace AlprSdk.Engine
                         hasHyphenL1 = false; // Khóa cứng '20C', '20H', '30C', '30G', '33C', '33A', '30A' tuyệt đối là ô tô
                     }
 
+                    // Dấu '-' nằm NGAY SAU mã tỉnh ('99-E1', '99-E') là chữ ký của biển xe máy 2 dòng.
+                    // Khác biệt hoàn toàn với dấu '-' nằm SAU sê-ri ('20H-', '21A-') của ô tô vuông.
+                    bool hasProvinceHyphenL1 = Regex.IsMatch(line1, @"^\s*\d{2}\s*-\s*[A-ZĐ]");
+                    if (cleanTop == "30G" || cleanTop == "20C" || cleanTop == "20H" || cleanTop == "30C" || cleanTop == "33C" || cleanTop == "33A" || cleanTop == "30A")
+                    {
+                        hasProvinceHyphenL1 = false;
+                    }
+
                     bool isMotorNoisePrefix = cleanTop.StartsWith("44K") || cleanTop.StartsWith("19K") || cleanTop.StartsWith("15K") || cleanTop.StartsWith("99T") || cleanTop.StartsWith("22C") || cleanTop.StartsWith("22H") || cleanTop == "29G" || cleanTop.StartsWith("99A") || cleanTop.StartsWith("15M") || cleanTop.StartsWith("36A") || cleanTop.StartsWith("15G") || cleanTop.StartsWith("11L");
-                    bool isCarSquareTop = (!hasHyphenL1 && cleanTop.Length == 3 && Regex.IsMatch(cleanTop, @"^\d{2}[A-ZĐ]$") && !cleanTop.StartsWith("99A") && !isMotorNoisePrefix)
+                    bool isCarSquareTop = (!hasHyphenL1 && !hasProvinceHyphenL1 && cleanTop.Length == 3 && Regex.IsMatch(cleanTop, @"^\d{2}[A-ZĐ]$") && !cleanTop.StartsWith("99A") && !isMotorNoisePrefix)
                                           || cleanTop == "30G" || cleanTop == "20C" || cleanTop == "20H" || cleanTop == "30C" || cleanTop == "33C" || cleanTop == "33A" || cleanTop == "30A";
 
                     bool isMotorcycle = true;
@@ -1116,10 +1220,21 @@ namespace AlprSdk.Engine
                     {
                         motorPrefix = "36AC";
                     }
-                    bool isTwoLetterCar = motorPrefix.Length >= 4 && ValidTwoLetterSeries.Contains(motorPrefix.Substring(2, 2));
+                    bool isTwoLetterCar = motorPrefix.Length >= 4 && ValidCarTwoLetterSeries.Contains(motorPrefix.Substring(2, 2));
 
-                    if (isMotorcycle && !isCarSquareTop && (motorPrefix.Length == 4 || motorPrefix.Length == 5) && !isTwoLetterCar)
+                    // Guard 2 dòng xe máy (R2): dòng 1 có dấu '-' ngay sau mã tỉnh VÀ dòng 2 đúng cụm 5 số TCVN.
+                    // Giúp biển 99-E1 / 222.68 không bị rơi nhầm sang nhánh ô tô vuông khi dòng 1 bị rụng ký tự thứ 4.
+                    bool isMotoTwoLineGuard = hasProvinceHyphenL1 &&
+                                              Regex.IsMatch(Regex.Replace(line2, @"[^\d]", ""), @"^\d{5}$");
+                    bool hasMotoPrefixShape = motorPrefix.Length == 4 || motorPrefix.Length == 5;
+
+                    if (isMotorcycle && !isCarSquareTop && (hasMotoPrefixShape || isMotoTwoLineGuard) && !isTwoLetterCar)
                     {
+                        if (!hasMotoPrefixShape)
+                        {
+                            // Khôi phục số phân vùng bị rụng ('99-E' -> '99E1') rồi tiếp tục nhánh xe máy.
+                            motorPrefix = $"{motorPrefix}1";
+                        }
                         // -------------------------------------------------------------
                         // NHÁNH BIỂN XE MÁY:
                         // Dòng 2: Chuẩn hóa dựa trên dấu chấm TCVN (XXX.YY)
@@ -1128,7 +1243,10 @@ namespace AlprSdk.Engine
                         // - Nếu không có dấu chấm: lấy 5 số đầu (Substring(0, 5)), không cắt đuôi.
                         // Ghép chuỗi: $"{motorPrefix}{cleanDigits}".
                         // -------------------------------------------------------------
-                        if (Regex.IsMatch(line2, @"(\d)\1{2,}") && validLines.Count > 2)
+                        // R3: 3 số đầu trùng nhau + dấu chấm TCVN ('222.68') là biển HỢP LỆ, không phải Attention Collapse.
+                        // Chỉ thay thế dòng 2 khi chuỗi lặp thực sự bất thường và còn giả thuyết đối chứng (validLines.Count > 2).
+                        bool isLegitTripleHead = Regex.IsMatch(line2, @"^\s*(\d)\1{2}\s*\.\s*\d{2}\s*$");
+                        if (Regex.IsMatch(line2, @"(\d)\1{2,}") && !isLegitTripleHead && validLines.Count > 2)
                         {
                             for (int i = 2; i < validLines.Count; i++)
                             {
@@ -1463,7 +1581,9 @@ namespace AlprSdk.Engine
 
                     // 2. Chuẩn hóa Dòng 2 (Dãy số đăng ký): Ép 100% về CHỮ SỐ
                     // Khử lặp số Attention Collapse (>= 3 số giống nhau liên tiếp) nếu có candidate khác
-                    if (Regex.IsMatch(line2, @"(\d)\1{2,}") && validLines.Count > 2)
+                    // (bảo toàn biển hợp lệ dạng '222.68' có 3 số đầu trùng nhau + dấu chấm TCVN)
+                    bool isLegitTripleHeadCar = Regex.IsMatch(line2, @"^\s*(\d)\1{2}\s*\.\s*\d{2}\s*$");
+                    if (Regex.IsMatch(line2, @"(\d)\1{2,}") && !isLegitTripleHeadCar && validLines.Count > 2)
                     {
                         for (int i = 2; i < validLines.Count; i++)
                         {
@@ -2422,7 +2542,7 @@ namespace AlprSdk.Engine
                 clean.Substring(4).All(char.IsDigit))
             {
                 string twoLetters = $"{clean[2]}{clean[3]}";
-                if (!ValidTwoLetterSeries.Contains(twoLetters))
+                if (!ValidCarTwoLetterSeries.Contains(twoLetters))
                 {
                     return "Xe máy";
                 }
@@ -2450,7 +2570,7 @@ namespace AlprSdk.Engine
                 clean.Substring(5).All(char.IsDigit))
             {
                 string twoLetters = $"{clean[2]}{clean[3]}";
-                if (!ValidTwoLetterSeries.Contains(twoLetters))
+                if (!ValidCarTwoLetterSeries.Contains(twoLetters))
                 {
                     return "Xe máy";
                 }
@@ -2581,7 +2701,7 @@ namespace AlprSdk.Engine
                     if (char.IsLetter(c3) || c3 == 'Đ')
                     {
                         string twoLetters = $"{cleanL1[2]}{c3}".ToUpperInvariant();
-                        if (!ValidTwoLetterSeries.Contains(twoLetters))
+                        if (!ValidCarTwoLetterSeries.Contains(twoLetters))
                             return "Xe máy";
                     }
                 }
@@ -2601,7 +2721,7 @@ namespace AlprSdk.Engine
             if (clean.Length == 9 && (char.IsLetter(clean[3]) || clean[3] == 'Đ'))
             {
                 string twoLetters = $"{clean[2]}{clean[3]}";
-                if (!ValidTwoLetterSeries.Contains(twoLetters))
+                if (!ValidCarTwoLetterSeries.Contains(twoLetters))
                     return "Xe máy";
             }
 
@@ -2622,7 +2742,7 @@ namespace AlprSdk.Engine
                 clean.Substring(5).All(char.IsDigit))
             {
                 string twoLetters = $"{clean[2]}{clean[3]}";
-                if (!ValidTwoLetterSeries.Contains(twoLetters))
+                if (!ValidCarTwoLetterSeries.Contains(twoLetters))
                     return "Xe máy";
             }
 

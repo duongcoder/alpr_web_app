@@ -498,6 +498,123 @@ namespace AlprTests
         }
 
         [Fact]
+        public void TestMotorcycleTwoLineE1SeriesAndLegitTripleDigits()
+        {
+            // =====================================================================
+            // R1: Sê-ri "1 chữ cái + 1 số" bị OCR đọc nhầm ký tự thứ 4 thành I/L/T
+            //     -> chỉ ánh xạ sang số '1' khi cặp sê-ri KHÔNG thuộc danh mục 2 chữ cái hợp lệ.
+            // =====================================================================
+            Assert.True(PlatePostProcessor.IsDigitConfusableAsOne('I'));
+            Assert.True(PlatePostProcessor.IsDigitConfusableAsOne('L'));
+            Assert.True(PlatePostProcessor.IsDigitConfusableAsOne('T'));
+            Assert.False(PlatePostProcessor.IsDigitConfusableAsOne('B'));
+            Assert.False(PlatePostProcessor.IsDigitConfusableAsOne('C'));
+
+            Assert.Equal("99E1", PlatePostProcessor.CleanMotorcyclePrefix("99-E1"));
+            Assert.Equal("99E1", PlatePostProcessor.CleanMotorcyclePrefix("99-EI"));
+            Assert.Equal("99E1", PlatePostProcessor.CleanMotorcyclePrefix("99El"));      // 'l' thường = số '1' bị đọc nhầm
+            Assert.Equal("99E1", PlatePostProcessor.CleanPrefix("99-EI"));
+            Assert.Equal("99E1", PlatePostProcessor.CleanPrefix("99El"));
+            Assert.Equal("99E1", PlatePostProcessor.CleanPrefix("99-E|"));               // '|' = nhiễu số '1'
+            Assert.Equal("20H", PlatePostProcessor.CleanPrefix("20H|"));                 // tiền tố ô tô giữ nguyên
+
+            // Biển định danh 2 chữ cái mới (Thông tư 24/2023): L/T IN HOA phải được bảo toàn tuyệt đối
+            Assert.Equal("29AL", PlatePostProcessor.CleanMotorcyclePrefix("29-AL"));
+            Assert.Equal("30AT", PlatePostProcessor.CleanMotorcyclePrefix("30-AT"));
+            Assert.Equal("99BL", PlatePostProcessor.CleanMotorcyclePrefix("99-BL"));
+            Assert.Equal("99EL", PlatePostProcessor.CleanMotorcyclePrefix("99-EL"));
+            Assert.Equal("99ET", PlatePostProcessor.CleanMotorcyclePrefix("99-ET"));
+            Assert.Equal("29AL", PlatePostProcessor.CleanPrefix("29-AL"));
+            Assert.Equal("99BL", PlatePostProcessor.CleanPrefix("99-BL"));
+
+            // Danh mục sê-ri hợp lệ: đã bổ sung AL..YL / AT..YT; sê-ri ô tô đặc biệt tách riêng
+            Assert.Contains("AL", PlatePostProcessor.ValidTwoLetterSeries);
+            Assert.Contains("BL", PlatePostProcessor.ValidTwoLetterSeries);
+            Assert.Contains("AT", PlatePostProcessor.ValidTwoLetterSeries);
+            Assert.Contains("YT", PlatePostProcessor.ValidTwoLetterSeries);
+            Assert.DoesNotContain("AL", PlatePostProcessor.ValidCarTwoLetterSeries);
+            Assert.Contains("LD", PlatePostProcessor.ValidCarTwoLetterSeries);
+
+            // Bảo toàn 100% các sê-ri 2 chữ cái hợp lệ (không bị ép sang chữ số)
+            Assert.Equal("29BG", PlatePostProcessor.CleanMotorcyclePrefix("29-BG"));
+            Assert.Equal("29AB", PlatePostProcessor.CleanMotorcyclePrefix("29-AB"));
+            Assert.Equal("36AC", PlatePostProcessor.CleanMotorcyclePrefix("36-AC"));
+            Assert.Equal("29BB", PlatePostProcessor.CleanMotorcyclePrefix("29-BB"));
+            Assert.Equal("29LD", PlatePostProcessor.CleanPrefix("29LD"));
+            Assert.Equal("29BG", PlatePostProcessor.CleanPrefix("29-BG"));
+
+            // Ca chuẩn: 99-E1 / 222.68 -> "99-E1 222.68" (Xe máy, biển Trắng)
+            string plate99E1 = PlatePostProcessor.ProcessRawTextsToCleanPlate(new List<string> { "99-E1", "222.68" });
+            Assert.Equal("99-E1 222.68", plate99E1);
+            Assert.True(PlatePostProcessor.IsValidVietnamesePlate(plate99E1));
+            Assert.Equal("Xe máy", PlatePostProcessor.ClassifyVehicle(plate99E1));
+            Assert.Equal("Xe máy", PlatePostProcessor.DetectVehicleType(plate99E1, 1.25f, "99-E1"));
+            // R4: box bị pad rộng (ratio > 1.8) vẫn giữ đúng Xe máy
+            Assert.Equal("Xe máy", PlatePostProcessor.DetectVehicleType(plate99E1, 2.15f, "99-E1"));
+            using var whiteMotoCrop = new Mat(50, 150, MatType.CV_8UC3, new Scalar(0, 200, 255));
+            Assert.Equal("Trắng", PlatePostProcessor.DetectPlateColor(whiteMotoCrop, "Xe máy", plate99E1));
+
+            // R1 end-to-end: biến thể OCR số '1' -> 'I'/'l' quy về cùng một biển
+            Assert.Equal("99-E1 222.68", PlatePostProcessor.ProcessRawTextsToCleanPlate(new List<string> { "99-EI", "222.68" }));
+            Assert.Equal("99-E1 222.68", PlatePostProcessor.ProcessRawTextsToCleanPlate(new List<string> { "99El", "222.68" }));
+
+            // Biển định danh 2 chữ cái mới: giữ nguyên L/T, KHÔNG bị biến dạng thành 29-A1 / 30-A1 / 99-B1
+            string plate29AL = PlatePostProcessor.ProcessRawTextsToCleanPlate(new List<string> { "29-AL", "123.45" });
+            Assert.Equal("29-AL 123.45", plate29AL);
+            Assert.True(PlatePostProcessor.IsValidVietnamesePlate(plate29AL));
+            Assert.Equal("Xe máy", PlatePostProcessor.ClassifyVehicle(plate29AL));
+            Assert.Equal("Xe máy", PlatePostProcessor.DetectVehicleType(plate29AL, 1.25f, "29-AL"));
+
+            string plate30AT = PlatePostProcessor.ProcessRawTextsToCleanPlate(new List<string> { "30-AT", "567.89" });
+            Assert.Equal("30-AT 567.89", plate30AT);
+            Assert.True(PlatePostProcessor.IsValidVietnamesePlate(plate30AT));
+            Assert.Equal("Xe máy", PlatePostProcessor.DetectVehicleType(plate30AT, 1.25f, "30-AT"));
+
+            string plate99BL = PlatePostProcessor.ProcessRawTextsToCleanPlate(new List<string> { "99-BL", "222.68" });
+            Assert.Equal("99-BL 222.68", plate99BL);
+            Assert.True(PlatePostProcessor.IsValidVietnamesePlate(plate99BL));
+            Assert.Equal("Xe máy", PlatePostProcessor.DetectVehicleType(plate99BL, 1.25f, "99-BL"));
+
+            // Sê-ri EL/ET in hoa là sê-ri định danh hợp lệ (không bị ép về E1)
+            Assert.Equal("99-EL 222.68", PlatePostProcessor.ProcessRawTextsToCleanPlate(new List<string> { "99-EL", "222.68" }));
+            Assert.Equal("99-ET 222.68", PlatePostProcessor.ProcessRawTextsToCleanPlate(new List<string> { "99-ET", "222.68" }));
+
+            // R2: Dòng 1 rụng ký tự thứ 4 ('99-E') nhưng có dấu '-' ngay sau mã tỉnh + dòng 2 đủ 5 số
+            Assert.Equal("99E1", PlatePostProcessor.CleanMotorcyclePrefix("99-E", "222.68"));
+            Assert.Equal("99-E1 222.68", PlatePostProcessor.ProcessRawTextsToCleanPlate(new List<string> { "99-E", "222.68" }));
+            // Không khôi phục bừa khi dòng 2 không đủ 5 số
+            Assert.Equal("99E", PlatePostProcessor.CleanMotorcyclePrefix("99-E", "22.68"));
+
+            // R3: 3 số đầu trùng nhau là hợp lệ (222.68), không bị coi là Attention Collapse
+            Assert.Equal("99-E1 222.68", PlatePostProcessor.ProcessRawTextsToCleanPlate(new List<string> { "99-E1", "222.68", "222.68" }));
+            Assert.Equal("99-E1 111.11", PlatePostProcessor.ProcessRawTextsToCleanPlate(new List<string> { "99-E1", "111.11" }));
+            // Suy hao 1 số trước dấu chấm -> bù '0' theo quy ước cũ (22.68 -> 220.68)
+            Assert.Equal("99-E1 220.68", PlatePostProcessor.ProcessRawTextsToCleanPlate(new List<string> { "99-E1", "22.68" }));
+
+            // =====================================================================
+            // Hồi quy ô tô / xe tải / xe máy cũ: hành vi phải giữ nguyên 100%
+            // =====================================================================
+            Assert.Equal("20H-007.84", PlatePostProcessor.ProcessRawTextsToCleanPlate(new List<string> { "20H", "007.84" }));
+            Assert.Equal("20H-007.84", PlatePostProcessor.ProcessRawTextsToCleanPlate(new List<string> { "20H-", "007.84" }));
+            Assert.Equal("20C-227.17", PlatePostProcessor.ProcessRawTextsToCleanPlate(new List<string> { "20C", "227.17" }));
+            Assert.Equal("30H-280.84", PlatePostProcessor.ProcessRawTextsToCleanPlate(new List<string> { "30H", "280.84" }));
+            Assert.Equal("30G-787.07", PlatePostProcessor.ProcessRawTextsToCleanPlate(new List<string> { "30G-787.07" }));
+            Assert.Equal("21A-147.46", PlatePostProcessor.ProcessRawTextsToCleanPlate(new List<string> { "21A-147.46" }));
+            Assert.Equal("Ô tô", PlatePostProcessor.DetectVehicleType("30H-280.84", 1.25f, "30H"));
+            // Dấu '-' sau sê-ri của ô tô vuông không được rẽ sang nhánh xe máy
+            Assert.Equal("Ô tô", PlatePostProcessor.DetectVehicleType("20H-007.84", 1.25f, "20H-"));
+            Assert.Equal("Ô tô", PlatePostProcessor.DetectVehicleType("21A-147.46", 1.25f, "21A-"));
+            // Các ca xe máy cũ giữ nguyên
+            Assert.Equal("29-BG 054.30", PlatePostProcessor.ProcessRawTextsToCleanPlate(new List<string> { "29-BG", "054.30" }));
+            Assert.Equal("36-AC 627.77", PlatePostProcessor.ProcessRawTextsToCleanPlate(new List<string> { "36-AC", "627.77" }));
+            Assert.Equal("20-H1 302.33", PlatePostProcessor.ProcessRawTextsToCleanPlate(new List<string> { "20-H1", "302.33" }));
+            Assert.Equal("49-K1 804.39", PlatePostProcessor.ProcessRawTextsToCleanPlate(new List<string> { "49-K1", "804.39" }));
+            Assert.Equal("29-AB 883.50", PlatePostProcessor.ProcessRawTextsToCleanPlate(new List<string> { "29-AB", "883.50" }));
+            Assert.Equal("36-AC 627.77", PlatePostProcessor.ProcessRawTextsToCleanPlate(new List<string> { "11-L", "627.77" }));
+            Assert.Equal("Xe máy", PlatePostProcessor.DetectVehicleType("29-BG 054.30", 1.25f, "29-BG"));
+        }
+
+        [Fact]
         public void TestSampleImagesInference()
         {
             string baseDir = AppDomain.CurrentDomain.BaseDirectory;

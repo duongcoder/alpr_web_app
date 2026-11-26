@@ -389,6 +389,15 @@ namespace AlprSdk.Engine
             // Ô tô biển vuông dòng 1 chỉ có 3 ký tự (2 số tỉnh + 1 chữ cái) và KHÔNG BAO GIỜ có dấu '-': '30G', '30H', '20C', '20H'
             // Xe máy dòng 1 LUÔN có dấu '-' HOẶC có 4-5 ký tự: '29-M1', '30-L7', '29-BG', '36-AC', '99-AA', '15-MD5'
             bool hasMotorHyphen = topRaw.Contains('-');
+
+            // Dấu '-' nằm NGAY SAU mã tỉnh ('99-E1') mới là chữ ký biển xe máy 2 dòng.
+            // Dấu '-' nằm SAU sê-ri ('20H-', '21A-') là biển ô tô vuông -> tuyệt đối không rẽ sang nhánh xe máy.
+            bool hasTrailingSeriesHyphen = Regex.IsMatch(topRaw, @"^\s*\d{2}\s*[A-ZĐ]{1,2}\s*-\s*$");
+            if (hasTrailingSeriesHyphen)
+            {
+                hasMotorHyphen = false;
+            }
+
             if (cleanTop == "30G" || cleanTop == "20C" || cleanTop == "20H" || cleanTop == "30C")
             {
                 hasMotorHyphen = false; // Khóa cứng '20C', '20H', '30C', '30G' tuyệt đối không có dấu '-', không bao giờ rẽ sang nhánh xe máy
@@ -406,7 +415,7 @@ namespace AlprSdk.Engine
                                 || cleanTop.StartsWith("15M") 
                                 || cleanTop.StartsWith("36A")
                                 || isMotorNoisePrefix)
-                                && !PlatePostProcessor.ValidTwoLetterSeries.Contains(cleanTop.Substring(Math.Max(0, cleanTop.Length - 2)));
+                                && !PlatePostProcessor.ValidCarTwoLetterSeries.Contains(cleanTop.Substring(Math.Max(0, cleanTop.Length - 2)));
 
             // =========================================================================
             // NHÁNH A: BIỂN XE MÁY (isMotorcycle == true)
@@ -725,7 +734,19 @@ namespace AlprSdk.Engine
                         cleanPlate = PlatePostProcessor.CleanLongPlate(fullRaw);
                     }
 
-                    // Bước 5: Trả về kết quả
+                    // Bước 5: Fallback biển 2 dòng bị pad rộng (ratio 2.0..2.4).
+                    // Chỉ chạy khi kết quả nhánh biển dài KHÔNG hợp lệ TCVN, nên không ảnh hưởng độ chính xác biển dài ô tô/xe tải.
+                    if (ratio < 2.4f && !PlatePostProcessor.IsValidVietnamesePlate(cleanPlate))
+                    {
+                        var (squareLines, squareConf) = RecognizeSquarePlate(cropImg);
+                        string squareClean = PlatePostProcessor.ProcessRawTextsToCleanPlate(squareLines);
+                        if (PlatePostProcessor.IsValidVietnamesePlate(squareClean))
+                        {
+                            return (squareLines, squareConf);
+                        }
+                    }
+
+                    // Bước 6: Trả về kết quả
                     if (!string.IsNullOrWhiteSpace(cleanPlate))
                     {
                         results.Add(cleanPlate);
