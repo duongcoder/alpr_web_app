@@ -615,6 +615,44 @@ namespace AlprTests
         }
 
         [Fact]
+        public void TestSignboardBlacklist_BlocksOfficeDeviceText()
+        {
+            // 1. Danh sách đen phải chứa đầy đủ từ khóa thiết bị điện tử / vỏ hộp / giao diện camera văn phòng
+            Assert.Contains("ACCESS", PlatePostProcessor.SignboardBlacklist);
+            Assert.Contains("CONTROLLER", PlatePostProcessor.SignboardBlacklist);
+            Assert.Contains("NETWORK", PlatePostProcessor.SignboardBlacklist);
+            Assert.Contains("CAMERA", PlatePostProcessor.SignboardBlacklist);
+            Assert.Contains("SWITCH", PlatePostProcessor.SignboardBlacklist);
+            Assert.Contains("ROUTER", PlatePostProcessor.SignboardBlacklist);
+            Assert.Contains("SYSTEM", PlatePostProcessor.SignboardBlacklist);
+            Assert.Contains("PRO", PlatePostProcessor.SignboardBlacklist);
+            Assert.Contains("DESKTOP", PlatePostProcessor.SignboardBlacklist);
+            Assert.Contains("OFFLINE", PlatePostProcessor.SignboardBlacklist);
+
+            // 2. Chuỗi OCR thô trên vỏ hộp "Access Controller" phải bị chặn hoàn toàn,
+            //    không được ép thành biển giả 55NT-000.11
+            Assert.Equal(string.Empty, PlatePostProcessor.ProcessRawTextsToCleanPlate(new List<string> { "Access Controller" }));
+            Assert.Equal(string.Empty, PlatePostProcessor.ProcessRawTextsToCleanPlate(new List<string> { "ACCESS CONTROLLER", "55NT-000.11" }));
+            Assert.Equal(string.Empty, PlatePostProcessor.ProcessRawTextsToCleanPlate(new List<string> { "Network Switch 24 Ports", "55NT-000.11" }));
+
+            // 3. Cùng logic với bộ lọc rawLines trong AlprPipelineEngine (loại bỏ box biển hiệu/vỏ hộp)
+            var deviceLines = new List<string> { "Access Controller" };
+            Assert.Contains(deviceLines, l => AlprPipelineEngine.SignboardBlacklist.Any(w => l.ToUpperInvariant().Contains(w)));
+
+            // 4. IsValidVietnamesePlate phải từ chối khi nguồn thô là vỏ hộp thiết bị
+            Assert.False(PlatePostProcessor.IsValidVietnamesePlate("55NT-000.11", "ACCESS CONTROLLER"));
+            Assert.False(PlatePostProcessor.IsValidVietnamesePlate("55NT-000.11", "Network Router"));
+
+            // 5. Không ảnh hưởng biển số hợp lệ thường gặp (ô tô, xe tải, xe máy)
+            var legitLines = new List<string> { "20H", "007.84" };
+            Assert.DoesNotContain(legitLines, l => AlprPipelineEngine.SignboardBlacklist.Any(w => l.ToUpperInvariant().Contains(w)));
+            Assert.Equal("20H-007.84", PlatePostProcessor.ProcessRawTextsToCleanPlate(legitLines));
+            Assert.Equal("99-E1 222.68", PlatePostProcessor.ProcessRawTextsToCleanPlate(new List<string> { "99-E1", "222.68" }));
+            Assert.Equal("29-AL 123.45", PlatePostProcessor.ProcessRawTextsToCleanPlate(new List<string> { "29-AL", "123.45" }));
+            Assert.True(PlatePostProcessor.IsValidVietnamesePlate("20H-007.84"));
+        }
+
+        [Fact]
         public void TestSampleImagesInference()
         {
             string baseDir = AppDomain.CurrentDomain.BaseDirectory;

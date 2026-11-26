@@ -47,7 +47,9 @@ namespace AlprWpfApp.Services.AI
 
         public static readonly HashSet<string> SignboardBlacklist = new(StringComparer.OrdinalIgnoreCase)
         {
-            "SMART", "PARKING", "PARK", "HOTEL", "CAUTION", "SECURITY", "CAMERA", "STOP", "SLOW", "ENTRY", "EXIT", "ZONE"
+            "SMART", "PARKING", "PARK", "HOTEL", "CAUTION", "SECURITY", "CAMERA", "STOP", "SLOW", "ENTRY", "EXIT", "ZONE",
+            // Nhiễu chữ trên thiết bị điện tử / vỏ hộp / giao diện camera văn phòng (vd: "Access Controller" -> 55NT-000.11)
+            "ACCESS", "CONTROLLER", "NETWORK", "SWITCH", "ROUTER", "SYSTEM", "PRO", "DESKTOP", "OFFLINE"
         };
 
         public static readonly HashSet<string> ValidProvinces = new(StringComparer.OrdinalIgnoreCase)

@@ -205,6 +205,63 @@ namespace AlprSdk.Engine
                     }
                 }
 
+                // Stream 2B: Center-ROI Zoom Pass (tăng độ nhạy biển số nhỏ ở khoảng cách xa).
+                // Chỉ chạy khi Stream 1 + Stream 2 (và các pass phục hồi) chưa có box đủ tin cậy (max conf < 0.45f)
+                // để giữ nguyên tốc độ siêu nhanh cho các xe tiến sát bàn cân.
+                bool hasConfidentBox = allDetectedBoxes.Any(b => b.Confidence >= 0.45f);
+                if (!hasConfidentBox && roiW >= 64 && roiH >= 64)
+                {
+                    // Vùng lõi trung tâm = 45% kích thước ROI (thu mỗi biên vào 27.5%), đảm bảo tối thiểu 160x160 px.
+                    int coreX = (int)Math.Round(roiX + roiW * 0.275);
+                    int coreY = (int)Math.Round(roiY + roiH * 0.275);
+                    int coreW = (int)Math.Round(roiW * 0.45);
+                    int coreH = (int)Math.Round(roiH * 0.45);
+
+                    if (coreW < 160 || coreH < 160)
+                    {
+                        int desiredW = Math.Min(Math.Max(coreW, 160), imgWidth);
+                        int desiredH = Math.Min(Math.Max(coreH, 160), imgHeight);
+                        int centerX = coreX + coreW / 2;
+                        int centerY = coreY + coreH / 2;
+
+                        coreX = Math.Clamp(centerX - desiredW / 2, 0, Math.Max(0, imgWidth - desiredW));
+                        coreY = Math.Clamp(centerY - desiredH / 2, 0, Math.Max(0, imgHeight - desiredH));
+                        coreW = desiredW;
+                        coreH = desiredH;
+                    }
+
+                    if (coreW >= 64 && coreH >= 64)
+                    {
+                        using var coreRoi = new Mat(inputFrame, new OpenCvSharp.Rect(coreX, coreY, coreW, coreH));
+                        // Letterbox 640x640 phóng đại điểm ảnh biển số ở xa lên ~2.5 lần so với full-frame
+                        var zoomDetections = _yoloDetector.Detect(coreRoi, 0.03f);
+                        foreach (var det in zoomDetections)
+                        {
+                            // Ánh xạ tọa độ box từ ảnh crop lõi ngược về hệ tọa độ frame gốc
+                            var mappedBox = new OpenCvSharp.Rect(
+                                det.BoundingBox.X + coreX,
+                                det.BoundingBox.Y + coreY,
+                                det.BoundingBox.Width,
+                                det.BoundingBox.Height
+                            );
+
+                            // Zoom pass chỉ BỔ SUNG box mới (vùng chưa từng phát hiện) để không lấn át
+                            // kết quả Stream 1/Stream 2 đã có (tránh làm sai lệch biển đã nhận diện đúng).
+                            bool isDuplicate = allDetectedBoxes.Any(b => ComputeIoU(b.BoundingBox, mappedBox) > 0.30f);
+                            if (isDuplicate)
+                                continue;
+
+                            allDetectedBoxes.Add(new PlateDetectionBox
+                            {
+                                BoundingBox = mappedBox,
+                                Confidence = det.Confidence,
+                                ClassId = det.ClassId,
+                                Label = det.Label
+                            });
+                        }
+                    }
+                }
+
                 // R4: Nếu không có box nào trong ScaleRoi, dùng các detection ngoài ROI làm ứng viên dự phòng.
                 // Ưu tiên tuyệt đối box trong ROI khi có; Gatekeeper TCVN + blacklist phía sau vẫn lọc nhiễu.
                 if (allDetectedBoxes.Count == 0 && outsideRoiBoxes.Count > 0)
@@ -475,6 +532,27 @@ namespace AlprSdk.Engine
             var dst = new Mat();
             Cv2.LUT(src, lutMat, dst);
             return dst;
+        }
+
+        /// <summary>
+        /// IoU giữa 2 bounding box (dùng cho Zoom Pass để chỉ bổ sung vùng biển chưa từng phát hiện).
+        /// </summary>
+        private static float ComputeIoU(OpenCvSharp.Rect boxA, OpenCvSharp.Rect boxB)
+        {
+            int x1 = Math.Max(boxA.X, boxB.X);
+            int y1 = Math.Max(boxA.Y, boxB.Y);
+            int x2 = Math.Min(boxA.Right, boxB.Right);
+            int y2 = Math.Min(boxA.Bottom, boxB.Bottom);
+
+            int interWidth = Math.Max(0, x2 - x1);
+            int interHeight = Math.Max(0, y2 - y1);
+            int interArea = interWidth * interHeight;
+
+            int areaA = boxA.Width * boxA.Height;
+            int areaB = boxB.Width * boxB.Height;
+            int unionArea = areaA + areaB - interArea;
+
+            return unionArea <= 0 ? 0f : (float)interArea / unionArea;
         }
 
         public void Dispose()
