@@ -35,7 +35,7 @@ namespace AlprSdk.Engine
         /// <summary>
         /// Xử lý suy luận trên 1 frame ảnh Mat với Dynamic Padding, ROI Filtering và Spatial Proximity Scoring
         /// </summary>
-        public PlateRecognitionResult ProcessFrame(Mat inputFrame, float confThreshold = 0.03f)
+        public PlateRecognitionResult ProcessFrame(Mat inputFrame, float confThreshold = 0.16f)
         {
             if (inputFrame == null || inputFrame.IsDisposed || inputFrame.Empty())
             {
@@ -47,6 +47,10 @@ namespace AlprSdk.Engine
 
             int imgWidth = inputFrame.Cols;
             int imgHeight = inputFrame.Rows;
+
+            // Ngưỡng YOLO tối thiểu 0.16f: đủ nhạy bắt biển xe máy góc nghiêng ở xa (conf ~0.18-0.25) nhưng vẫn chặn vân nứt mặt đường.
+            // Tham số truyền vào chỉ có thể nâng cao hơn, không thể hạ thấp dưới mức an toàn này.
+            float yoloConfThreshold = Math.Max(confThreshold, 0.16f);
 
             bool isSmallDirectPlate = (imgWidth <= 450 && imgHeight <= 250);
 
@@ -61,7 +65,7 @@ namespace AlprSdk.Engine
                 var outsideRoiBoxes = new List<PlateDetectionBox>();
 
                 // Stream 1: Chạy YOLOv8 trên toàn cảnh Full Frame (bắt xe ở cự ly gần/trung bình)
-                var fullDetections = _yoloDetector.Detect(inputFrame, confThreshold);
+                var fullDetections = _yoloDetector.Detect(inputFrame, yoloConfThreshold);
                 foreach (var det in fullDetections)
                 {
                     // Tính tọa độ tâm chuẩn hóa [0..1] của Box
@@ -98,7 +102,7 @@ namespace AlprSdk.Engine
                 if (roiW >= 64 && roiH >= 64)
                 {
                     using var roiFrame = new Mat(inputFrame, new OpenCvSharp.Rect(roiX, roiY, roiW, roiH));
-                    var roiDetections = _yoloDetector.Detect(roiFrame, confThreshold);
+                    var roiDetections = _yoloDetector.Detect(roiFrame, yoloConfThreshold);
                     foreach (var det in roiDetections)
                     {
                         // Ánh xạ tọa độ box từ roiFrame ngược về hệ tọa độ frame gốc
@@ -184,25 +188,8 @@ namespace AlprSdk.Engine
                         }
                     }
 
-                    // Nếu vẫn 0 box: Quét trực tiếp vùng chữ sơn dập thành thùng xe ben [roiX + 0.20*roiW, roiY + 0.15*roiH, 0.60*roiW, 0.35*roiH]
-                    if (allDetectedBoxes.Count == 0)
-                    {
-                        int stampX = Math.Max(0, roiX + (int)(0.20f * roiW));
-                        int stampY = Math.Max(0, roiY + (int)(0.15f * roiH));
-                        int stampW = Math.Min(inputFrame.Width - stampX, (int)(0.60f * roiW));
-                        int stampH = Math.Min(inputFrame.Height - stampY, (int)(0.35f * roiH));
-
-                        if (stampW >= 32 && stampH >= 32)
-                        {
-                            allDetectedBoxes.Add(new PlateDetectionBox
-                            {
-                                BoundingBox = new OpenCvSharp.Rect(stampX, stampY, stampW, stampH),
-                                Confidence = 0.30f,
-                                ClassId = 0,
-                                Label = "stamped_body"
-                            });
-                        }
-                    }
+                    // ĐÃ LOẠI BỎ fallback tự cắt vùng trống "stamped_body" (conf 0.30):
+                    // tránh ép vân nứt mặt đường / mảng tối thành biển số giả khi khung hình không có xe.
                 }
 
                 // Stream 2B: Center-ROI Zoom Pass (tăng độ nhạy biển số nhỏ ở khoảng cách xa).
@@ -234,7 +221,7 @@ namespace AlprSdk.Engine
                     {
                         using var coreRoi = new Mat(inputFrame, new OpenCvSharp.Rect(coreX, coreY, coreW, coreH));
                         // Letterbox 640x640 phóng đại điểm ảnh biển số ở xa lên ~2.5 lần so với full-frame
-                        var zoomDetections = _yoloDetector.Detect(coreRoi, 0.03f);
+                        var zoomDetections = _yoloDetector.Detect(coreRoi, yoloConfThreshold);
                         foreach (var det in zoomDetections)
                         {
                             // Ánh xạ tọa độ box từ ảnh crop lõi ngược về hệ tọa độ frame gốc
@@ -244,6 +231,11 @@ namespace AlprSdk.Engine
                                 det.BoundingBox.Width,
                                 det.BoundingBox.Height
                             );
+
+                            // Loại box bị cắt bởi biên vùng lõi 45%: box "cụt" thường conf rất cao nhưng mất ký tự cuối
+                            // (vd biển 20C-227.67 bị cắt còn 227.6) -> nhường cho Stream 2C quét rộng hơn.
+                            if (IsBoxClipped(det.BoundingBox, coreW, coreH))
+                                continue;
 
                             // Zoom pass chỉ BỔ SUNG box mới (vùng chưa từng phát hiện) để không lấn át
                             // kết quả Stream 1/Stream 2 đã có (tránh làm sai lệch biển đã nhận diện đúng).
@@ -262,21 +254,64 @@ namespace AlprSdk.Engine
                     }
                 }
 
+                // Stream 2C: Wide-Core Zoom Pass — fallback khi biển nằm sát biên vùng lõi 45% nên bị cắt cụt.
+                // Lõi 70% (inset 15%) bao trọn biển, chỉ chạy khi vẫn chưa có box đủ tin cậy (>= 0.28f)
+                // để không ảnh hưởng tốc độ các ca bình thường.
+                if (!allDetectedBoxes.Any(b => b.Confidence >= 0.28f) && roiW >= 64 && roiH >= 64)
+                {
+                    int wideX = (int)Math.Round(roiX + roiW * 0.15);
+                    int wideY = (int)Math.Round(roiY + roiH * 0.15);
+                    int wideW = (int)Math.Round(roiW * 0.70);
+                    int wideH = (int)Math.Round(roiH * 0.70);
+
+                    wideX = Math.Clamp(wideX, 0, Math.Max(0, imgWidth - 1));
+                    wideY = Math.Clamp(wideY, 0, Math.Max(0, imgHeight - 1));
+                    wideW = Math.Clamp(wideW, 1, Math.Max(1, imgWidth - wideX));
+                    wideH = Math.Clamp(wideH, 1, Math.Max(1, imgHeight - wideY));
+
+                    if (wideW >= 64 && wideH >= 64)
+                    {
+                        using var wideRoi = new Mat(inputFrame, new OpenCvSharp.Rect(wideX, wideY, wideW, wideH));
+                        var wideDetections = _yoloDetector.Detect(wideRoi, yoloConfThreshold);
+                        foreach (var det in wideDetections)
+                        {
+                            // Bỏ box bị cắt bởi biên ảnh crop (vật thể nằm ngoài vùng quét)
+                            if (IsBoxClipped(det.BoundingBox, wideW, wideH))
+                                continue;
+
+                            var mappedBox = new OpenCvSharp.Rect(
+                                det.BoundingBox.X + wideX,
+                                det.BoundingBox.Y + wideY,
+                                det.BoundingBox.Width,
+                                det.BoundingBox.Height
+                            );
+
+                            if (allDetectedBoxes.Any(b => ComputeIoU(b.BoundingBox, mappedBox) > 0.30f))
+                                continue;
+
+                            allDetectedBoxes.Add(new PlateDetectionBox
+                            {
+                                BoundingBox = mappedBox,
+                                Confidence = det.Confidence,
+                                ClassId = det.ClassId,
+                                Label = det.Label
+                            });
+                        }
+                    }
+                }
+
                 // R4: Nếu không có box nào trong ScaleRoi, dùng các detection ngoài ROI làm ứng viên dự phòng.
                 // Ưu tiên tuyệt đối box trong ROI khi có; Gatekeeper TCVN + blacklist phía sau vẫn lọc nhiễu.
                 if (allDetectedBoxes.Count == 0 && outsideRoiBoxes.Count > 0)
                 {
-                    allDetectedBoxes.AddRange(outsideRoiBoxes.Where(b => b.Confidence >= 0.20f));
+                    allDetectedBoxes.AddRange(outsideRoiBoxes.Where(b => b.Confidence >= 0.15f));
                 }
 
                 // Hợp nhất (Merge & NMS) các detection từ cả 2 luồng
                 var mergedBoxes = YoloDetector.ApplyNms(allDetectedBoxes, 0.45f);
 
-                // Bộ lọc nhiễu Box: Nếu trong danh sách ứng viên có ít nhất 1 box Score >= 0.35f, tự động loại bỏ các box nhiễu Score < 0.20f
-                if (mergedBoxes.Count > 0 && mergedBoxes.Any(b => b.Confidence >= 0.35f))
-                {
-                    mergedBoxes = mergedBoxes.Where(b => b.Confidence >= 0.20f).ToList();
-                }
+                // Bộ lọc cuối cùng: chỉ giữ box có độ tin cậy >= 0.15f (chấm dứt biển giả từ mặt đường)
+                mergedBoxes = mergedBoxes.Where(b => b.Confidence >= 0.15f).ToList();
 
                 foreach (var box in mergedBoxes)
                 {
@@ -553,6 +588,19 @@ namespace AlprSdk.Engine
             int unionArea = areaA + areaB - interArea;
 
             return unionArea <= 0 ? 0f : (float)interArea / unionArea;
+        }
+
+        /// <summary>
+        /// Kiểm tra box có bị cắt bởi biên vùng ảnh crop hay không (dung sai 2px).
+        /// Box "cụt" thường có conf cao nhưng mất ký tự cuối của biển nên phải loại bỏ.
+        /// </summary>
+        private static bool IsBoxClipped(OpenCvSharp.Rect box, int cropWidth, int cropHeight)
+        {
+            const int tolerance = 2;
+            return box.X <= tolerance
+                || box.Y <= tolerance
+                || box.Right >= cropWidth - tolerance
+                || box.Bottom >= cropHeight - tolerance;
         }
 
         public void Dispose()

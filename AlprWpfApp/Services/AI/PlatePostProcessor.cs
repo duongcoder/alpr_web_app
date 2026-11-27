@@ -1324,7 +1324,11 @@ namespace AlprWpfApp.Services.AI
                             }
                             else if (headDigits.Length > 3)
                             {
-                                headDigits = headDigits.Substring(0, 3);
+                                // Giữ 3 chữ số CUỐI khi số dư nằm ở đầu (vd '0028' -> '028'):
+                                // bảo toàn chữ số thứ 4 của biển 5 số dạng 028.46
+                                headDigits = headDigits[0] == '0'
+                                    ? headDigits.Substring(headDigits.Length - 3)
+                                    : headDigits.Substring(0, 3);
                             }
 
                             // Xử lý lặp số ở tailDigits dạng 771 -> 71, hoặc lặp đuôi 000 -> 00
@@ -1390,6 +1394,13 @@ namespace AlprWpfApp.Services.AI
                             if (headDigits.Length == 3 && tailDigits.Length == 2)
                             {
                                 cleanDigits = $"{headDigits}{tailDigits}";
+                            }
+
+                            // Bảo toàn tuyệt đối cụm 5 chữ số khi dòng 2 có đúng 5 số (vd '028.46'):
+                            // không bao giờ rút gọn thành 4 số (18-BA 0286) do các nhánh khử nhiễu phía trên.
+                            if (cleanDigits.Length == 4 && allDigits.Length == 5)
+                            {
+                                cleanDigits = allDigits;
                             }
                         }
 

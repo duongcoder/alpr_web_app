@@ -20,7 +20,7 @@ namespace AlprWpfApp.Services.AI
         private bool _isDisposed;
 
         public bool IsAutoInference { get; set; } = true;
-        public float ConfidenceThreshold { get; set; } = 0.01f;
+        public float ConfidenceThreshold { get; set; } = 0.16f;
 
         public event Action<PlateRecognitionResult>? PlateRecognized;
 

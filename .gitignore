@@ -5,3 +5,11 @@ __pycache__/
 **/obj/
 *.onnx
 *.zip
+# Python virtual environment & OCR training artifacts
+ocr_training/.venv311/
+ocr_training/dataset_out/
+ocr_training/backup_model/
+ocr_training/__pycache__/
+*.pt
+*.bak
+*.zip

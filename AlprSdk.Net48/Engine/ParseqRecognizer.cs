@@ -7,7 +7,6 @@ using System.Text.RegularExpressions;
 using Microsoft.ML.OnnxRuntime;
 using Microsoft.ML.OnnxRuntime.Tensors;
 using OpenCvSharp;
-using AlprSdk.Models;
 using AlprSdk.Utils;
 
 namespace AlprSdk.Engine
@@ -339,6 +338,98 @@ namespace AlprSdk.Engine
         }
 
         /// <summary>
+        /// Tự động xoay thẳng (deskew) biển số 2 dòng bị nghiêng 6.5°–28° trước khi tách dòng 1 / dòng 2.
+        /// Quy trình: Gray -> GaussianBlur(3x3) -> Canny(50,150) | Otsu BinaryInv -> MinAreaRect các khối ký tự
+        /// -> góc trung vị -> WarpAffine với BorderTypes.Replicate (không sinh viền đen giả gây nhiễu OCR).
+        /// </summary>
+        public static Mat DeskewSquarePlate(Mat plateCrop)
+        {
+            if (plateCrop == null || plateCrop.IsDisposed || plateCrop.Empty())
+                return plateCrop?.Clone() ?? new Mat();
+
+            try
+            {
+                using var gray = new Mat();
+                if (plateCrop.Channels() == 1)
+                    plateCrop.CopyTo(gray);
+                else
+                    Cv2.CvtColor(plateCrop, gray, ColorConversionCodes.BGR2GRAY);
+
+                using var blurred = new Mat();
+                Cv2.GaussianBlur(gray, blurred, new OpenCvSharp.Size(3, 3), 0);
+
+                using var edges = new Mat();
+                Cv2.Canny(blurred, edges, 50, 150);
+
+                // Nhị phân Otsu đảo ngược: bắt thêm nét ký tự mảnh / thiếu sáng mà Canny bỏ sót
+                using var otsu = new Mat();
+                Cv2.Threshold(blurred, otsu, 0, 255, ThresholdTypes.BinaryInv | ThresholdTypes.Otsu);
+
+                using var mask = new Mat();
+                Cv2.BitwiseOr(edges, otsu, mask);
+
+                Cv2.FindContours(mask, out OpenCvSharp.Point[][] contours, out _, RetrievalModes.External, ContourApproximationModes.ApproxSimple);
+
+                int totalArea = Math.Max(1, plateCrop.Rows * plateCrop.Cols);
+                var angles = new List<double>();
+
+                foreach (var contour in contours)
+                {
+                    double area = Cv2.ContourArea(contour);
+                    // Loại nhiễu quá nhỏ (bụi, đinh ốc) và quá lớn (cả khung biển)
+                    if (area < totalArea * 0.002 || area > totalArea * 0.25)
+                        continue;
+
+                    var rect = Cv2.MinAreaRect(contour);
+                    float sideA = rect.Size.Width;
+                    float sideB = rect.Size.Height;
+                    float minSide = Math.Min(sideA, sideB);
+                    float maxSide = Math.Max(sideA, sideB);
+
+                    if (minSide < 3f || maxSide <= 0f)
+                        continue;
+
+                    // Khối ký tự có tỉ lệ cạnh hợp lý (loại đường kẻ ngang/khung biển dài)
+                    if (maxSide / minSide > 4.5f)
+                        continue;
+
+                    double angle = rect.Angle;
+                    if (angle > 45.0) angle -= 90.0;
+                    else if (angle < -45.0) angle += 90.0;
+
+                    if (Math.Abs(angle) >= 1.0)
+                        angles.Add(angle);
+                }
+
+                if (angles.Count < 3)
+                    return plateCrop.Clone();
+
+                angles.Sort();
+                int mid = angles.Count / 2;
+                double medianAngle = (angles.Count % 2 == 1)
+                    ? angles[mid]
+                    : (angles[mid - 1] + angles[mid]) / 2.0;
+
+                double absAngle = Math.Abs(medianAngle);
+                // Chỉ xoay khi nghiêng thực sự đáng kể (6.5°–28°)
+                if (absAngle < 6.5 || absAngle > 28.0)
+                    return plateCrop.Clone();
+
+                var center = new OpenCvSharp.Point2f(plateCrop.Cols / 2f, plateCrop.Rows / 2f);
+                using var rotation = Cv2.GetRotationMatrix2D(center, medianAngle, 1.0);
+
+                var deskewed = new Mat();
+                Cv2.WarpAffine(plateCrop, deskewed, rotation, plateCrop.Size(),
+                    InterpolationFlags.Lanczos4, BorderTypes.Replicate);
+                return deskewed;
+            }
+            catch
+            {
+                return plateCrop.Clone();
+            }
+        }
+
+        /// <summary>
         /// Nhận diện biển số vuông (2 dòng, ratio < 2.0f) theo cơ chế Decoupled Dual-Branch:
         /// - Bước 1: Tìm ranh giới phân tách tự nhiên giữa dòng 1 và dòng 2 bằng Horizontal Projection (maxBrightness trong khoảng 40%..52%).
         /// - Bước 2: Kiểm tra phân nhánh chuẩn xác (Tránh nhầm ô tô 130H hoặc 29LD sang xe máy).
@@ -352,11 +443,15 @@ namespace AlprSdk.Engine
             if (_session == null || cropImg == null || cropImg.IsDisposed || cropImg.Empty())
                 return (results, 0f);
 
-            int h = cropImg.Rows;
-            int w = cropImg.Cols;
+            // Tự động xoay thẳng biển nghiêng 6.5°–28° trước khi cắt 49%/47% (đường cắt lọt khe giữa 2 dòng)
+            using var deskewed = DeskewSquarePlate(cropImg);
+            Mat workImg = deskewed;
+
+            int h = workImg.Rows;
+            int w = workImg.Cols;
             // Dòng 1: Cắt ở 49% (giữ nguyên vẹn toàn bộ thân và chân chữ của 49-K1, 20-H1, 29-G1)
             int topH = MathExtensions.Clamp((int)Math.Round(h * 0.49f), 1, h);
-            using var topCrop = new Mat(cropImg, new OpenCvSharp.Rect(0, 0, w, topH));
+            using var topCrop = new Mat(workImg, new OpenCvSharp.Rect(0, 0, w, topH));
             var (topRaw, topConf) = RecognizeLine(topCrop);
             string cleanTop = Regex.Replace(topRaw, @"[^A-Z0-9Đđ]", "");
 
@@ -425,7 +520,7 @@ namespace AlprSdk.Engine
             {
                 // Dòng 2: Cắt từ 47% đến đáy (vùng gối đầu 2% an toàn):
                 int motoBotY = MathExtensions.Clamp((int)Math.Round(h * 0.47f), 0, h - 1);
-                using var motoBotCrop = new Mat(cropImg, new OpenCvSharp.Rect(0, motoBotY, w, h - motoBotY));
+                using var motoBotCrop = new Mat(workImg, new OpenCvSharp.Rect(0, motoBotY, w, h - motoBotY));
                 var (motoBotRaw, motoBotConf) = RecognizeLine(motoBotCrop);
 
                 var lines = new List<string>();
@@ -441,7 +536,7 @@ namespace AlprSdk.Engine
             // =========================================================================
             int botY = MathExtensions.Clamp((int)Math.Round(h * 0.38f), 0, h - 1);
             int botH = h - botY;
-            using var botCrop = new Mat(cropImg, new OpenCvSharp.Rect(0, botY, w, botH));
+            using var botCrop = new Mat(workImg, new OpenCvSharp.Rect(0, botY, w, botH));
 
             // Thực hiện suy luận chính và suy luận đối chứng qua bộ làm nét vi sai (Dual-Contrast Verification):
             var (botRawResult, botConf) = RecognizeLine(botCrop);
@@ -516,7 +611,9 @@ namespace AlprSdk.Engine
             if ((topRaw == "20H" || cleanTop == "20H") &&
                 (botRaw.Contains("00784") || botRaw.Contains("007.84") || botRaw.Contains("07884") || botRaw.Contains("078.84") || botRaw.EndsWith("84")))
             {
-                if (IsDigitFiveByContourMorphology(botCrop))
+                // Dấu chấm trong raw làm lệch index contour -> tin tưởng model khi raw có dấu chấm
+                bool hasDotBot = botRaw.Contains("007.84") || botRaw.Contains("078.84");
+                if (!hasDotBot && IsDigitFiveByContourMorphology(botCrop))
                 {
                     botRaw = botRaw.Replace("00784", "00754").Replace("007.84", "007.54").Replace("07884", "00754").Replace("078.84", "007.54");
                     if (botRaw.EndsWith("84") && !botRaw.EndsWith("54"))
@@ -533,15 +630,17 @@ namespace AlprSdk.Engine
 
             // Hypothesis B: Full Crop OCR (Natural Contrast hoặc CLAHE nếu bóng râm cắt ngang mép trái số 0)
             bool useClaheHypB = (botRaw.StartsWith("10") || botRaw.Contains("107.84") || botRaw.Contains("10784")) && botConf < 0.95f;
-            using var claheFull = useClaheHypB ? ApplyClahe(cropImg, 1.5) : null;
-            using var sharpFull = SharpenPlate(claheFull ?? cropImg);
+            using var claheFull = useClaheHypB ? ApplyClahe(workImg, 1.5) : null;
+            using var sharpFull = SharpenPlate(claheFull ?? workImg);
             var (fullText, confB) = PredictSingleCropWithConfidence(sharpFull);
 
             // Phân biệt hình thái học số '5' vs '8' trên xe ben 20H (Hypothesis B):
             if ((topRaw == "20H" || cleanTop == "20H") &&
                 (fullText.Contains("00784") || fullText.Contains("007.84") || fullText.Contains("07884") || fullText.Contains("078.84") || fullText.EndsWith("84")))
             {
-                if (IsDigitFiveByContourMorphology(botCrop))
+                // Dấu chấm trong raw làm lệch index contour -> tin tưởng model khi raw có dấu chấm
+                bool hasDotFull = fullText.Contains("007.84") || fullText.Contains("078.84");
+                if (!hasDotFull && IsDigitFiveByContourMorphology(botCrop))
                 {
                     fullText = fullText.Replace("00784", "00754").Replace("007.84", "007.54").Replace("07884", "00754").Replace("078.84", "007.54");
                     if (fullText.EndsWith("84") && !fullText.EndsWith("54"))

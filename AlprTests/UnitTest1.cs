@@ -653,6 +653,59 @@ namespace AlprTests
         }
 
         [Fact]
+        public void TestMotorcycleFiveDigitsPreserved_AndSkewedPlate()
+        {
+            // Biển 18-BA 028.46: dòng 2 đủ 5 chữ số (028 + 46) phải được bảo toàn, KHÔNG rút gọn thành 18-BA 0286
+            Assert.Equal("18-BA 028.46", PlatePostProcessor.ProcessRawTextsToCleanPlate(new List<string> { "18-BA", "028.46" }));
+            Assert.Equal("18-BA 028.46", PlatePostProcessor.ProcessRawTextsToCleanPlate(new List<string> { "18-BA", "02846" }));
+            Assert.True(PlatePostProcessor.IsValidVietnamesePlate("18-BA 028.46"));
+            Assert.Equal("Xe máy", PlatePostProcessor.DetectVehicleType("18-BA 028.46", 1.25f, "18-BA"));
+            Assert.Equal("Xe máy", PlatePostProcessor.ClassifyVehicle("18-BA 028.46"));
+
+            // Biển nghiêng 36-AF 759.46: bảo toàn nguyên vẹn 5 chữ số đuôi
+            Assert.Equal("36-AF 759.46", PlatePostProcessor.ProcessRawTextsToCleanPlate(new List<string> { "36-AF", "759.46" }));
+            Assert.Equal("36-AF 759.46", PlatePostProcessor.ProcessRawTextsToCleanPlate(new List<string> { "36-AF", "75946" }));
+            Assert.True(PlatePostProcessor.IsValidVietnamesePlate("36-AF 759.46"));
+            Assert.Equal("Xe máy", PlatePostProcessor.DetectVehicleType("36-AF 759.46", 1.25f, "36-AF"));
+
+            // Không hồi quy các ca 5 số khác
+            Assert.Equal("29-BG 054.30", PlatePostProcessor.ProcessRawTextsToCleanPlate(new List<string> { "29-BG", "054.30" }));
+            Assert.Equal("99-E1 222.68", PlatePostProcessor.ProcessRawTextsToCleanPlate(new List<string> { "99-E1", "222.68" }));
+            Assert.Equal("29-AL 123.45", PlatePostProcessor.ProcessRawTextsToCleanPlate(new List<string> { "29-AL", "123.45" }));
+        }
+
+        [Fact]
+        public void TestDeskewSquarePlate_StraightAndSkewedInput()
+        {
+            // Ảnh biển thẳng: Deskew phải trả về bản sao gần như nguyên vẹn (không tự xoay)
+            using var straight = new Mat(80, 240, MatType.CV_8UC3, new Scalar(255, 255, 255));
+            Cv2.Rectangle(straight, new Rect(18, 16, 18, 44), new Scalar(0, 0, 0), -1);
+            Cv2.Rectangle(straight, new Rect(48, 16, 16, 44), new Scalar(0, 0, 0), -1);
+            Cv2.Rectangle(straight, new Rect(76, 16, 20, 44), new Scalar(0, 0, 0), -1);
+            Cv2.Rectangle(straight, new Rect(110, 16, 18, 44), new Scalar(0, 0, 0), -1);
+            Cv2.Rectangle(straight, new Rect(140, 16, 18, 44), new Scalar(0, 0, 0), -1);
+
+            using var straightFixed = ParseqRecognizer.DeskewSquarePlate(straight);
+            Assert.False(straightFixed.Empty());
+            Assert.Equal(straight.Size(), straightFixed.Size());
+            Assert.True(Cv2.Norm(straight, straightFixed, NormTypes.L1) < 1.0, "Ảnh thẳng không được tự xoay");
+
+            // Ảnh biển nghiêng 12°: Deskew phải trả về Mat hợp lệ cùng kích thước (không ném exception)
+            var center = new Point2f(straight.Cols / 2.0f, straight.Rows / 2.0f);
+            using var rot = Cv2.GetRotationMatrix2D(center, 12.0, 1.0);
+            using var skewed = new Mat();
+            Cv2.WarpAffine(straight, skewed, rot, straight.Size(), InterpolationFlags.Cubic, BorderTypes.Replicate);
+
+            using var skewedFixed = ParseqRecognizer.DeskewSquarePlate(skewed);
+            Assert.False(skewedFixed.Empty());
+            Assert.Equal(skewed.Size(), skewedFixed.Size());
+
+            // Ảnh rỗng/null phải trả về Mat rỗng an toàn
+            using var emptyFixed = ParseqRecognizer.DeskewSquarePlate(new Mat());
+            Assert.NotNull(emptyFixed);
+        }
+
+        [Fact]
         public void TestSampleImagesInference()
         {
             string baseDir = AppDomain.CurrentDomain.BaseDirectory;
@@ -3024,5 +3077,6 @@ namespace AlprTests
                 Assert.Equal("30A-123.45", resEngine.Plate_text);
             }
         }
+
     }
 }
