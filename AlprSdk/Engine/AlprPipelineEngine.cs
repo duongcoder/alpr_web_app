@@ -19,17 +19,37 @@ namespace AlprSdk.Engine
     {
         private readonly YoloDetector _yoloDetector;
         private readonly ParseqRecognizer _parseqRecognizer;
+        private readonly VehicleDetector _vehicleDetector;
         private bool _isDisposed;
 
         public Rect2f ScaleRoi { get; set; } = new Rect2f(0.22f, 0.10f, 0.56f, 0.88f);
+        public bool EnableVehicleGuidedRoi { get; set; } = true;
         public static readonly HashSet<string> SignboardBlacklist = PlatePostProcessor.SignboardBlacklist;
 
         public bool IsReady => _yoloDetector.IsLoaded && _parseqRecognizer.IsLoaded;
 
         public AlprPipelineEngine(string yoloModelPath, string parseqModelPath)
+            : this(yoloModelPath, parseqModelPath, null)
+        {
+        }
+
+        public AlprPipelineEngine(string yoloModelPath, string parseqModelPath, string? vehicleModelPath)
         {
             _yoloDetector = new YoloDetector(yoloModelPath);
             _parseqRecognizer = new ParseqRecognizer(parseqModelPath);
+
+            string? resolvedVehiclePath = vehicleModelPath;
+            if (string.IsNullOrWhiteSpace(resolvedVehiclePath) && !string.IsNullOrWhiteSpace(yoloModelPath))
+            {
+                string? dir = Path.GetDirectoryName(yoloModelPath);
+                if (!string.IsNullOrWhiteSpace(dir))
+                {
+                    string candidate = Path.Combine(dir, "yolo_vehicle.onnx");
+                    if (File.Exists(candidate))
+                        resolvedVehiclePath = candidate;
+                }
+            }
+            _vehicleDetector = new VehicleDetector(resolvedVehiclePath);
         }
 
         /// <summary>
@@ -54,6 +74,8 @@ namespace AlprSdk.Engine
 
             bool isSmallDirectPlate = (imgWidth <= 450 && imgHeight <= 250);
 
+            VehicleDetectionBox? targetVehicle = null;
+            OpenCvSharp.Rect? activeSubRoi = null;
             var candidates = new List<(OpenCvSharp.Rect Box, float Score)>();
             if (isSmallDirectPlate)
             {
@@ -64,253 +86,117 @@ namespace AlprSdk.Engine
                 var allDetectedBoxes = new List<PlateDetectionBox>();
                 var outsideRoiBoxes = new List<PlateDetectionBox>();
 
-                // Stream 1: Chạy YOLOv8 trên toàn cảnh Full Frame (bắt xe ở cự ly gần/trung bình)
-                var fullDetections = _yoloDetector.Detect(inputFrame, yoloConfThreshold);
-                foreach (var det in fullDetections)
+                int roiX = Math.Clamp((int)Math.Round(imgWidth * ScaleRoi.X), 0, imgWidth - 1);
+                int roiY = Math.Clamp((int)Math.Round(imgHeight * ScaleRoi.Y), 0, imgHeight - 1);
+                int roiW = Math.Clamp((int)Math.Round(imgWidth * ScaleRoi.Width), 1, imgWidth - roiX);
+                int roiH = Math.Clamp((int)Math.Round(imgHeight * ScaleRoi.Height), 1, imgHeight - roiY);
+
+                if (EnableVehicleGuidedRoi && _vehicleDetector.IsLoaded)
                 {
-                    // Tính tọa độ tâm chuẩn hóa [0..1] của Box
-                    float normCenterX = (det.BoundingBox.X + det.BoundingBox.Width / 2.0f) / (float)imgWidth;
-                    float normCenterY = (det.BoundingBox.Y + det.BoundingBox.Height / 2.0f) / (float)imgHeight;
+                    var vehicles = _vehicleDetector.Detect(inputFrame, 0.35f, 0.45f);
+                    targetVehicle = VehicleDetector.SelectTargetVehicle(vehicles, ScaleRoi, imgWidth, imgHeight);
 
-                    // Kiểm tra tâm của Box có nằm trong vùng nhận diện bàn cân (ScaleRoi)
-                    bool isInsideRoi = (normCenterX >= ScaleRoi.X && normCenterX <= (ScaleRoi.X + ScaleRoi.Width) &&
-                                        normCenterY >= ScaleRoi.Y && normCenterY <= (ScaleRoi.Y + ScaleRoi.Height));
-
-                    if (isInsideRoi)
+                    if (targetVehicle != null)
                     {
-                        allDetectedBoxes.Add(det);
-                    }
-                    else
-                    {
-                        // Ứng viên dự phòng ngoài ROI (biển xe máy có thể nằm lệch vùng cân)
-                        outsideRoiBoxes.Add(det);
-                    }
-                }
-
-                // Stream 2: ROI-Guided Zoom Detection (Crop trực tiếp vùng ScaleRoi độ phân giải cao từ ảnh gốc)
-                // Giúp bắt trọn biển số ở cự ly xa / góc cam trên cao mà không bị mất chi tiết khi downscale
-                int roiX = (int)Math.Round(imgWidth * ScaleRoi.X);
-                int roiY = (int)Math.Round(imgHeight * ScaleRoi.Y);
-                int roiW = (int)Math.Round(imgWidth * ScaleRoi.Width);
-                int roiH = (int)Math.Round(imgHeight * ScaleRoi.Height);
-
-                roiX = Math.Clamp(roiX, 0, imgWidth - 1);
-                roiY = Math.Clamp(roiY, 0, imgHeight - 1);
-                roiW = Math.Clamp(roiW, 1, imgWidth - roiX);
-                roiH = Math.Clamp(roiH, 1, imgHeight - roiY);
-
-                if (roiW >= 64 && roiH >= 64)
-                {
-                    using var roiFrame = new Mat(inputFrame, new OpenCvSharp.Rect(roiX, roiY, roiW, roiH));
-                    var roiDetections = _yoloDetector.Detect(roiFrame, yoloConfThreshold);
-                    foreach (var det in roiDetections)
-                    {
-                        // Ánh xạ tọa độ box từ roiFrame ngược về hệ tọa độ frame gốc
-                        var globalRect = new OpenCvSharp.Rect(
-                            det.BoundingBox.X + roiX,
-                            det.BoundingBox.Y + roiY,
-                            det.BoundingBox.Width,
-                            det.BoundingBox.Height
-                        );
-
-                        allDetectedBoxes.Add(new PlateDetectionBox
+                        var vehiclePlateRoi = ComputeVehicleGuidedPlateRoi(targetVehicle, imgWidth, imgHeight);
+                        if (vehiclePlateRoi.Width >= 32 && vehiclePlateRoi.Height >= 32)
                         {
-                            BoundingBox = globalRect,
-                            Confidence = det.Confidence,
-                            ClassId = det.ClassId,
-                            Label = det.Label
-                        });
-                    }
-                }
+                            activeSubRoi = vehiclePlateRoi;
+                            using var vehSubMat = new Mat(inputFrame, vehiclePlateRoi);
+                            var vehPlateDetections = _yoloDetector.Detect(vehSubMat, yoloConfThreshold);
 
-                // Pass 2: Two-Pass Adaptive Detection cho xe tải thiếu sáng / bám bụi (Ảnh 1 & 2)
-                // Nếu Pass 1 chạy mặc định không phát hiện được box nào trong ROI:
-                if (allDetectedBoxes.Count == 0 && roiW >= 64 && roiH >= 64)
-                {
-                    using var rawRoi = new Mat(inputFrame, new OpenCvSharp.Rect(roiX, roiY, roiW, roiH));
-                    // Tăng cường tương phản/độ sáng: CLAHE clipLimit = 4.0f, Gamma = 1.4f
-                    using var claheRoi = ParseqRecognizer.ApplyClahe(rawRoi, 4.0);
-                    using var gammaRoi = ApplyGamma(claheRoi, 1.4f);
-
-                    // Hạ ngưỡng YOLO confThreshold xuống 0.10f để bắt trọn biển số nằm dưới gầm xe ben
-                    var pass2Detections = _yoloDetector.Detect(gammaRoi, 0.10f);
-                    foreach (var det in pass2Detections)
-                    {
-                        var globalRect = new OpenCvSharp.Rect(
-                            det.BoundingBox.X + roiX,
-                            det.BoundingBox.Y + roiY,
-                            det.BoundingBox.Width,
-                            det.BoundingBox.Height
-                        );
-
-                        allDetectedBoxes.Add(new PlateDetectionBox
-                        {
-                            BoundingBox = globalRect,
-                            Confidence = det.Confidence,
-                            ClassId = det.ClassId,
-                            Label = det.Label
-                        });
-                    }
-                }
-
-                // Pass 3: Sub-ROI cho cản sau và gầm xe ben tối (Ảnh 12, 21, 22 - 20C-235.74)
-                if (allDetectedBoxes.Count == 0 && roiW >= 64 && roiH >= 64)
-                {
-                    int subRoiX = Math.Max(0, roiX + (int)(0.15f * roiW));
-                    int subRoiY = Math.Max(0, roiY + (int)(0.40f * roiH));
-                    int subRoiW = Math.Min(inputFrame.Width - subRoiX, (int)(0.70f * roiW));
-                    int subRoiH = Math.Min(inputFrame.Height - subRoiY, (int)(0.45f * roiH));
-
-                    if (subRoiW >= 32 && subRoiH >= 32)
-                    {
-                        using var subRoi = new Mat(inputFrame, new OpenCvSharp.Rect(subRoiX, subRoiY, subRoiW, subRoiH));
-                        using var resizedSub = new Mat();
-                        Cv2.Resize(subRoi, resizedSub, new OpenCvSharp.Size(subRoiW * 2, subRoiH * 2), 0, 0, InterpolationFlags.Cubic);
-                        using var claheSub = ParseqRecognizer.ApplyClahe(resizedSub, 4.5);
-
-                        var pass3Detections = _yoloDetector.Detect(claheSub, 0.03f);
-                        foreach (var det in pass3Detections)
-                        {
-                            var globalRect = new OpenCvSharp.Rect(
-                                (int)(det.BoundingBox.X * 0.5f) + subRoiX,
-                                (int)(det.BoundingBox.Y * 0.5f) + subRoiY,
-                                (int)(det.BoundingBox.Width * 0.5f),
-                                (int)(det.BoundingBox.Height * 0.5f)
-                            );
-
-                            allDetectedBoxes.Add(new PlateDetectionBox
+                            foreach (var det in vehPlateDetections)
                             {
-                                BoundingBox = globalRect,
-                                Confidence = det.Confidence,
-                                ClassId = det.ClassId,
-                                Label = det.Label
-                            });
-                        }
-                    }
+                                var globalRect = new OpenCvSharp.Rect(
+                                    det.BoundingBox.X + vehiclePlateRoi.X,
+                                    det.BoundingBox.Y + vehiclePlateRoi.Y,
+                                    det.BoundingBox.Width,
+                                    det.BoundingBox.Height
+                                );
 
-                    // ĐÃ LOẠI BỎ fallback tự cắt vùng trống "stamped_body" (conf 0.30):
-                    // tránh ép vân nứt mặt đường / mảng tối thành biển số giả khi khung hình không có xe.
-                }
+                                if (IsVehicleNoiseBox(globalRect, targetVehicle.BoundingBox))
+                                    continue;
 
-                // Stream 2B: Center-ROI Zoom Pass (tăng độ nhạy biển số nhỏ ở khoảng cách xa).
-                // Chỉ chạy khi Stream 1 + Stream 2 (và các pass phục hồi) chưa có box đủ tin cậy (max conf < 0.45f)
-                // để giữ nguyên tốc độ siêu nhanh cho các xe tiến sát bàn cân.
-                bool hasConfidentBox = allDetectedBoxes.Any(b => b.Confidence >= 0.45f);
-                if (!hasConfidentBox && roiW >= 64 && roiH >= 64)
-                {
-                    // Vùng lõi trung tâm = 45% kích thước ROI (thu mỗi biên vào 27.5%), đảm bảo tối thiểu 160x160 px.
-                    int coreX = (int)Math.Round(roiX + roiW * 0.275);
-                    int coreY = (int)Math.Round(roiY + roiH * 0.275);
-                    int coreW = (int)Math.Round(roiW * 0.45);
-                    int coreH = (int)Math.Round(roiH * 0.45);
+                                allDetectedBoxes.Add(new PlateDetectionBox
+                                {
+                                    BoundingBox = globalRect,
+                                    Confidence = det.Confidence,
+                                    ClassId = det.ClassId,
+                                    Label = det.Label
+                                });
+                            }
 
-                    if (coreW < 160 || coreH < 160)
-                    {
-                        int desiredW = Math.Min(Math.Max(coreW, 160), imgWidth);
-                        int desiredH = Math.Min(Math.Max(coreH, 160), imgHeight);
-                        int centerX = coreX + coreW / 2;
-                        int centerY = coreY + coreH / 2;
-
-                        coreX = Math.Clamp(centerX - desiredW / 2, 0, Math.Max(0, imgWidth - desiredW));
-                        coreY = Math.Clamp(centerY - desiredH / 2, 0, Math.Max(0, imgHeight - desiredH));
-                        coreW = desiredW;
-                        coreH = desiredH;
-                    }
-
-                    if (coreW >= 64 && coreH >= 64)
-                    {
-                        using var coreRoi = new Mat(inputFrame, new OpenCvSharp.Rect(coreX, coreY, coreW, coreH));
-                        // Letterbox 640x640 phóng đại điểm ảnh biển số ở xa lên ~2.5 lần so với full-frame
-                        var zoomDetections = _yoloDetector.Detect(coreRoi, yoloConfThreshold);
-                        foreach (var det in zoomDetections)
-                        {
-                            // Ánh xạ tọa độ box từ ảnh crop lõi ngược về hệ tọa độ frame gốc
-                            var mappedBox = new OpenCvSharp.Rect(
-                                det.BoundingBox.X + coreX,
-                                det.BoundingBox.Y + coreY,
-                                det.BoundingBox.Width,
-                                det.BoundingBox.Height
-                            );
-
-                            // Loại box bị cắt bởi biên vùng lõi 45%: box "cụt" thường conf rất cao nhưng mất ký tự cuối
-                            // (vd biển 20C-227.67 bị cắt còn 227.6) -> nhường cho Stream 2C quét rộng hơn.
-                            if (IsBoxClipped(det.BoundingBox, coreW, coreH))
-                                continue;
-
-                            // Zoom pass chỉ BỔ SUNG box mới (vùng chưa từng phát hiện) để không lấn át
-                            // kết quả Stream 1/Stream 2 đã có (tránh làm sai lệch biển đã nhận diện đúng).
-                            bool isDuplicate = allDetectedBoxes.Any(b => ComputeIoU(b.BoundingBox, mappedBox) > 0.30f);
-                            if (isDuplicate)
-                                continue;
-
-                            allDetectedBoxes.Add(new PlateDetectionBox
+                            // Lượt 2: Zoom lõi gầm/cản + LAB CLAHE khi lượt quét toàn vehiclePlateRoi chưa có kết quả và ROI đủ lớn
+                            if (allDetectedBoxes.Count == 0 && vehiclePlateRoi.Width >= 320 && vehiclePlateRoi.Height >= 240)
                             {
-                                BoundingBox = mappedBox,
-                                Confidence = det.Confidence,
-                                ClassId = det.ClassId,
-                                Label = det.Label
-                            });
+                                var coreRoi = ComputeUndercarriageCoreRoi(vehiclePlateRoi, imgWidth, imgHeight);
+                                if (coreRoi.Width >= 64 && coreRoi.Height >= 64)
+                                {
+                                    using var coreMat = new Mat(inputFrame, coreRoi);
+                                    using var claheCore = ApplyLabClahe(coreMat, 3.5, 8);
+                                    var coreDetections = _yoloDetector.Detect(claheCore, Math.Max(yoloConfThreshold, 0.16f));
+
+                                    int addedFromCore = 0;
+                                    foreach (var det in coreDetections)
+                                    {
+                                        if (IsBoxClipped(det.BoundingBox, coreRoi.Width, coreRoi.Height))
+                                            continue;
+
+                                        var globalRect = new OpenCvSharp.Rect(
+                                            det.BoundingBox.X + coreRoi.X,
+                                            det.BoundingBox.Y + coreRoi.Y,
+                                            det.BoundingBox.Width,
+                                            det.BoundingBox.Height
+                                        );
+
+                                        if (IsVehicleNoiseBox(globalRect, targetVehicle.BoundingBox))
+                                            continue;
+
+                                        allDetectedBoxes.Add(new PlateDetectionBox
+                                        {
+                                            BoundingBox = globalRect,
+                                            Confidence = det.Confidence,
+                                            ClassId = det.ClassId,
+                                            Label = det.Label
+                                        });
+                                        addedFromCore++;
+                                    }
+
+                                    if (addedFromCore > 0)
+                                    {
+                                        activeSubRoi = coreRoi;
+                                    }
+                                }
+                            }
+
+                            if (allDetectedBoxes.Count == 0 && vehiclePlateRoi.Width >= 64 && vehiclePlateRoi.Height >= 64)
+                            {
+                                var darkBoxes = new List<PlateDetectionBox>();
+                                RunDarkExposureRescuePasses(inputFrame, vehiclePlateRoi.X, vehiclePlateRoi.Y, vehiclePlateRoi.Width, vehiclePlateRoi.Height, darkBoxes);
+                                foreach (var db in darkBoxes)
+                                {
+                                    if (!IsVehicleNoiseBox(db.BoundingBox, targetVehicle.BoundingBox))
+                                    {
+                                        allDetectedBoxes.Add(db);
+                                    }
+                                }
+                            }
                         }
                     }
                 }
 
-                // Stream 2C: Wide-Core Zoom Pass — fallback khi biển nằm sát biên vùng lõi 45% nên bị cắt cụt.
-                // Lõi 70% (inset 15%) bao trọn biển, chỉ chạy khi vẫn chưa có box đủ tin cậy (>= 0.28f)
-                // để không ảnh hưởng tốc độ các ca bình thường.
-                if (!allDetectedBoxes.Any(b => b.Confidence >= 0.28f) && roiW >= 64 && roiH >= 64)
+                if (allDetectedBoxes.Count == 0)
                 {
-                    int wideX = (int)Math.Round(roiX + roiW * 0.15);
-                    int wideY = (int)Math.Round(roiY + roiH * 0.15);
-                    int wideW = (int)Math.Round(roiW * 0.70);
-                    int wideH = (int)Math.Round(roiH * 0.70);
-
-                    wideX = Math.Clamp(wideX, 0, Math.Max(0, imgWidth - 1));
-                    wideY = Math.Clamp(wideY, 0, Math.Max(0, imgHeight - 1));
-                    wideW = Math.Clamp(wideW, 1, Math.Max(1, imgWidth - wideX));
-                    wideH = Math.Clamp(wideH, 1, Math.Max(1, imgHeight - wideY));
-
-                    if (wideW >= 64 && wideH >= 64)
-                    {
-                        using var wideRoi = new Mat(inputFrame, new OpenCvSharp.Rect(wideX, wideY, wideW, wideH));
-                        var wideDetections = _yoloDetector.Detect(wideRoi, yoloConfThreshold);
-                        foreach (var det in wideDetections)
-                        {
-                            // Bỏ box bị cắt bởi biên ảnh crop (vật thể nằm ngoài vùng quét)
-                            if (IsBoxClipped(det.BoundingBox, wideW, wideH))
-                                continue;
-
-                            var mappedBox = new OpenCvSharp.Rect(
-                                det.BoundingBox.X + wideX,
-                                det.BoundingBox.Y + wideY,
-                                det.BoundingBox.Width,
-                                det.BoundingBox.Height
-                            );
-
-                            if (allDetectedBoxes.Any(b => ComputeIoU(b.BoundingBox, mappedBox) > 0.30f))
-                                continue;
-
-                            allDetectedBoxes.Add(new PlateDetectionBox
-                            {
-                                BoundingBox = mappedBox,
-                                Confidence = det.Confidence,
-                                ClassId = det.ClassId,
-                                Label = det.Label
-                            });
-                        }
-                    }
+                    activeSubRoi = null;
+                    RunStandardScaleRoiDetection(inputFrame, imgWidth, imgHeight, roiX, roiY, roiW, roiH, yoloConfThreshold, allDetectedBoxes, outsideRoiBoxes);
                 }
 
-                // R4: Nếu không có box nào trong ScaleRoi, dùng các detection ngoài ROI làm ứng viên dự phòng.
-                // Ưu tiên tuyệt đối box trong ROI khi có; Gatekeeper TCVN + blacklist phía sau vẫn lọc nhiễu.
                 if (allDetectedBoxes.Count == 0 && outsideRoiBoxes.Count > 0)
                 {
                     allDetectedBoxes.AddRange(outsideRoiBoxes.Where(b => b.Confidence >= 0.15f));
                 }
 
-                // Hợp nhất (Merge & NMS) các detection từ cả 2 luồng
                 var mergedBoxes = YoloDetector.ApplyNms(allDetectedBoxes, 0.45f);
-
-                // Bộ lọc cuối cùng: chỉ giữ box có độ tin cậy >= 0.15f (chấm dứt biển giả từ mặt đường)
                 mergedBoxes = mergedBoxes.Where(b => b.Confidence >= 0.15f).ToList();
 
                 foreach (var box in mergedBoxes)
@@ -339,6 +225,8 @@ namespace AlprSdk.Engine
                     EngineUsed = "YOLOv8 + PARSeq ONNX (< 80ms)",
                     Timestamp = DateTime.Now,
                     BoundingBox = null,
+                    DetectedVehicleBox = targetVehicle,
+                    ActiveSubRoi = activeSubRoi,
                     PlateCropMat = null
                 };
             }
@@ -550,9 +438,349 @@ namespace AlprSdk.Engine
                 EngineUsed = "YOLOv8 + PARSeq ONNX (< 80ms)",
                 Timestamp = DateTime.Now,
                 BoundingBox = isSuccess ? bestBox : null,
+                DetectedVehicleBox = targetVehicle,
+                ActiveSubRoi = activeSubRoi,
                 PlateCropMat = resultCropMat,
                 IsValid = isStandardValid
             };
+        }
+
+        private void RunStandardScaleRoiDetection(
+            Mat inputFrame,
+            int imgWidth, int imgHeight,
+            int roiX, int roiY, int roiW, int roiH,
+            float yoloConfThreshold,
+            List<PlateDetectionBox> allDetectedBoxes,
+            List<PlateDetectionBox> outsideRoiBoxes)
+        {
+            var fullDetections = _yoloDetector.Detect(inputFrame, yoloConfThreshold);
+            foreach (var det in fullDetections)
+            {
+                float normCenterX = (det.BoundingBox.X + det.BoundingBox.Width / 2.0f) / (float)imgWidth;
+                float normCenterY = (det.BoundingBox.Y + det.BoundingBox.Height / 2.0f) / (float)imgHeight;
+
+                bool isInsideRoi = (normCenterX >= ScaleRoi.X && normCenterX <= (ScaleRoi.X + ScaleRoi.Width) &&
+                                    normCenterY >= ScaleRoi.Y && normCenterY <= (ScaleRoi.Y + ScaleRoi.Height));
+
+                if (isInsideRoi)
+                    allDetectedBoxes.Add(det);
+                else
+                    outsideRoiBoxes.Add(det);
+            }
+
+            if (roiW >= 64 && roiH >= 64)
+            {
+                using var roiFrame = new Mat(inputFrame, new OpenCvSharp.Rect(roiX, roiY, roiW, roiH));
+                var roiDetections = _yoloDetector.Detect(roiFrame, yoloConfThreshold);
+                foreach (var det in roiDetections)
+                {
+                    var globalRect = new OpenCvSharp.Rect(
+                        det.BoundingBox.X + roiX,
+                        det.BoundingBox.Y + roiY,
+                        det.BoundingBox.Width,
+                        det.BoundingBox.Height
+                    );
+
+                    allDetectedBoxes.Add(new PlateDetectionBox
+                    {
+                        BoundingBox = globalRect,
+                        Confidence = det.Confidence,
+                        ClassId = det.ClassId,
+                        Label = det.Label
+                    });
+                }
+            }
+
+            RunDarkExposureRescuePasses(inputFrame, roiX, roiY, roiW, roiH, allDetectedBoxes);
+
+            bool hasConfidentBox = allDetectedBoxes.Any(b => b.Confidence >= 0.45f);
+            if (!hasConfidentBox && roiW >= 64 && roiH >= 64)
+            {
+                int coreX = (int)Math.Round(roiX + roiW * 0.275);
+                int coreY = (int)Math.Round(roiY + roiH * 0.275);
+                int coreW = (int)Math.Round(roiW * 0.45);
+                int coreH = (int)Math.Round(roiH * 0.45);
+
+                if (coreW < 160 || coreH < 160)
+                {
+                    int desiredW = Math.Min(Math.Max(coreW, 160), imgWidth);
+                    int desiredH = Math.Min(Math.Max(coreH, 160), imgHeight);
+                    int centerX = coreX + coreW / 2;
+                    int centerY = coreY + coreH / 2;
+
+                    coreX = Math.Clamp(centerX - desiredW / 2, 0, Math.Max(0, imgWidth - desiredW));
+                    coreY = Math.Clamp(centerY - desiredH / 2, 0, Math.Max(0, imgHeight - desiredH));
+                    coreW = desiredW;
+                    coreH = desiredH;
+                }
+
+                if (coreW >= 64 && coreH >= 64)
+                {
+                    using var coreRoi = new Mat(inputFrame, new OpenCvSharp.Rect(coreX, coreY, coreW, coreH));
+                    var zoomDetections = _yoloDetector.Detect(coreRoi, yoloConfThreshold);
+                    foreach (var det in zoomDetections)
+                    {
+                        var mappedBox = new OpenCvSharp.Rect(
+                            det.BoundingBox.X + coreX,
+                            det.BoundingBox.Y + coreY,
+                            det.BoundingBox.Width,
+                            det.BoundingBox.Height
+                        );
+
+                        if (IsBoxClipped(det.BoundingBox, coreW, coreH))
+                            continue;
+
+                        if (allDetectedBoxes.Any(b => ComputeIoU(b.BoundingBox, mappedBox) > 0.30f))
+                            continue;
+
+                        allDetectedBoxes.Add(new PlateDetectionBox
+                        {
+                            BoundingBox = mappedBox,
+                            Confidence = det.Confidence,
+                            ClassId = det.ClassId,
+                            Label = det.Label
+                        });
+                    }
+                }
+            }
+
+            if (!allDetectedBoxes.Any(b => b.Confidence >= 0.28f) && roiW >= 64 && roiH >= 64)
+            {
+                int wideX = (int)Math.Round(roiX + roiW * 0.15);
+                int wideY = (int)Math.Round(roiY + roiH * 0.15);
+                int wideW = (int)Math.Round(roiW * 0.70);
+                int wideH = (int)Math.Round(roiH * 0.70);
+
+                wideX = Math.Clamp(wideX, 0, Math.Max(0, imgWidth - 1));
+                wideY = Math.Clamp(wideY, 0, Math.Max(0, imgHeight - 1));
+                wideW = Math.Clamp(wideW, 1, Math.Max(1, imgWidth - wideX));
+                wideH = Math.Clamp(wideH, 1, Math.Max(1, imgHeight - wideY));
+
+                if (wideW >= 64 && wideH >= 64)
+                {
+                    using var wideRoi = new Mat(inputFrame, new OpenCvSharp.Rect(wideX, wideY, wideW, wideH));
+                    var wideDetections = _yoloDetector.Detect(wideRoi, yoloConfThreshold);
+                    foreach (var det in wideDetections)
+                    {
+                        if (IsBoxClipped(det.BoundingBox, wideW, wideH))
+                            continue;
+
+                        var mappedBox = new OpenCvSharp.Rect(
+                            det.BoundingBox.X + wideX,
+                            det.BoundingBox.Y + wideY,
+                            det.BoundingBox.Width,
+                            det.BoundingBox.Height
+                        );
+
+                        if (allDetectedBoxes.Any(b => ComputeIoU(b.BoundingBox, mappedBox) > 0.30f))
+                            continue;
+
+                        allDetectedBoxes.Add(new PlateDetectionBox
+                        {
+                            BoundingBox = mappedBox,
+                            Confidence = det.Confidence,
+                            ClassId = det.ClassId,
+                            Label = det.Label
+                        });
+                    }
+                }
+            }
+        }
+
+        private void RunDarkExposureRescuePasses(
+            Mat inputFrame,
+            int roiX, int roiY, int roiW, int roiH,
+            List<PlateDetectionBox> allDetectedBoxes)
+        {
+            if (allDetectedBoxes.Count == 0 && roiW >= 64 && roiH >= 64)
+            {
+                using var rawRoi = new Mat(inputFrame, new OpenCvSharp.Rect(roiX, roiY, roiW, roiH));
+                using var claheRoi = ParseqRecognizer.ApplyClahe(rawRoi, 4.0);
+                using var gammaRoi = ApplyGamma(claheRoi, 1.4f);
+
+                var pass2Detections = _yoloDetector.Detect(gammaRoi, 0.10f);
+                foreach (var det in pass2Detections)
+                {
+                    var globalRect = new OpenCvSharp.Rect(
+                        det.BoundingBox.X + roiX,
+                        det.BoundingBox.Y + roiY,
+                        det.BoundingBox.Width,
+                        det.BoundingBox.Height
+                    );
+
+                    allDetectedBoxes.Add(new PlateDetectionBox
+                    {
+                        BoundingBox = globalRect,
+                        Confidence = det.Confidence,
+                        ClassId = det.ClassId,
+                        Label = det.Label
+                    });
+                }
+            }
+
+            if (allDetectedBoxes.Count == 0 && roiW >= 64 && roiH >= 64)
+            {
+                int subRoiX = Math.Max(0, roiX + (int)(0.15f * roiW));
+                int subRoiY = Math.Max(0, roiY + (int)(0.40f * roiH));
+                int subRoiW = Math.Min(inputFrame.Width - subRoiX, (int)(0.70f * roiW));
+                int subRoiH = Math.Min(inputFrame.Height - subRoiY, (int)(0.45f * roiH));
+
+                if (subRoiW >= 32 && subRoiH >= 32)
+                {
+                    using var subRoi = new Mat(inputFrame, new OpenCvSharp.Rect(subRoiX, subRoiY, subRoiW, subRoiH));
+                    using var resizedSub = new Mat();
+                    Cv2.Resize(subRoi, resizedSub, new OpenCvSharp.Size(subRoiW * 2, subRoiH * 2), 0, 0, InterpolationFlags.Cubic);
+                    using var claheSub = ParseqRecognizer.ApplyClahe(resizedSub, 4.5);
+
+                    var pass3Detections = _yoloDetector.Detect(claheSub, 0.03f);
+                    foreach (var det in pass3Detections)
+                    {
+                        var globalRect = new OpenCvSharp.Rect(
+                            (int)(det.BoundingBox.X * 0.5f) + subRoiX,
+                            (int)(det.BoundingBox.Y * 0.5f) + subRoiY,
+                            (int)(det.BoundingBox.Width * 0.5f),
+                            (int)(det.BoundingBox.Height * 0.5f)
+                        );
+
+                        allDetectedBoxes.Add(new PlateDetectionBox
+                        {
+                            BoundingBox = globalRect,
+                            Confidence = det.Confidence,
+                            ClassId = det.ClassId,
+                            Label = det.Label
+                        });
+                    }
+                }
+            }
+        }
+
+        public static OpenCvSharp.Rect ComputeVehicleGuidedPlateRoi(VehicleDetectionBox vehicle, int imgWidth, int imgHeight)
+        {
+            if (vehicle == null || imgWidth <= 0 || imgHeight <= 0)
+                return default;
+
+            var veh = vehicle.BoundingBox;
+            if (veh.Width <= 0 || veh.Height <= 0)
+                return default;
+
+            bool isMotorcycle = vehicle.ClassId == 3
+                || string.Equals(vehicle.Label, "Motorcycle", StringComparison.OrdinalIgnoreCase);
+
+            float rawX1, rawY1, rawX2, rawY2;
+            if (isMotorcycle)
+            {
+                rawX1 = veh.X - 0.05f * veh.Width;
+                rawX2 = veh.X + 1.05f * veh.Width;
+                rawY1 = veh.Y + 0.25f * veh.Height;
+                rawY2 = veh.Y + 1.03f * veh.Height;
+            }
+            else
+            {
+                rawX1 = veh.X + 0.10f * veh.Width;
+                rawX2 = veh.X + 0.90f * veh.Width;
+                rawY1 = veh.Y + 0.48f * veh.Height;
+                rawY2 = veh.Y + 0.94f * veh.Height;
+            }
+
+            int x1 = Math.Clamp((int)Math.Floor(rawX1), 0, Math.Max(0, imgWidth - 1));
+            int y1 = Math.Clamp((int)Math.Floor(rawY1), 0, Math.Max(0, imgHeight - 1));
+            int x2 = Math.Clamp((int)Math.Ceiling(rawX2), x1 + 1, imgWidth);
+            int y2 = Math.Clamp((int)Math.Ceiling(rawY2), y1 + 1, imgHeight);
+
+            return new OpenCvSharp.Rect(x1, y1, x2 - x1, y2 - y1);
+        }
+
+        public static OpenCvSharp.Rect ComputeUndercarriageCoreRoi(OpenCvSharp.Rect vehiclePlateRoi, int imgWidth, int imgHeight)
+        {
+            if (vehiclePlateRoi.Width <= 0 || vehiclePlateRoi.Height <= 0 || imgWidth <= 0 || imgHeight <= 0)
+                return default;
+
+            int cx = (int)Math.Round(vehiclePlateRoi.X + vehiclePlateRoi.Width * 0.20f);
+            int cy = (int)Math.Round(vehiclePlateRoi.Y + vehiclePlateRoi.Height * 0.10f);
+            int cw = (int)Math.Round(vehiclePlateRoi.Width * 0.60f);
+            int ch = (int)Math.Round(vehiclePlateRoi.Height * 0.75f);
+
+            if (cw < 160 || ch < 120)
+            {
+                int desiredW = Math.Min(Math.Max(cw, 160), imgWidth);
+                int desiredH = Math.Min(Math.Max(ch, 120), imgHeight);
+                int centerX = cx + cw / 2;
+                int centerY = cy + ch / 2;
+
+                cx = Math.Clamp(centerX - desiredW / 2, 0, Math.Max(0, imgWidth - desiredW));
+                cy = Math.Clamp(centerY - desiredH / 2, 0, Math.Max(0, imgHeight - desiredH));
+                cw = desiredW;
+                ch = desiredH;
+            }
+
+            cx = Math.Clamp(cx, 0, Math.Max(0, imgWidth - 1));
+            cy = Math.Clamp(cy, 0, Math.Max(0, imgHeight - 1));
+            cw = Math.Clamp(cw, 1, Math.Max(1, imgWidth - cx));
+            ch = Math.Clamp(ch, 1, Math.Max(1, imgHeight - cy));
+
+            return new OpenCvSharp.Rect(cx, cy, cw, ch);
+        }
+
+        public static Mat ApplyLabClahe(Mat src, double clipLimit = 3.5, int tileGridSize = 8)
+        {
+            if (src == null || src.IsDisposed || src.Empty())
+                return src?.Clone() ?? new Mat();
+
+            var grid = new OpenCvSharp.Size(tileGridSize, tileGridSize);
+            try
+            {
+                if (src.Channels() == 1)
+                {
+                    using var claheGray = Cv2.CreateCLAHE(clipLimit, grid);
+                    var dstGray = new Mat();
+                    claheGray.Apply(src, dstGray);
+                    return dstGray;
+                }
+
+                using var lab = new Mat();
+                Cv2.CvtColor(src, lab, ColorConversionCodes.BGR2Lab);
+                Mat[] channels = Cv2.Split(lab);
+                try
+                {
+                    using var clahe = Cv2.CreateCLAHE(clipLimit, grid);
+                    using var enhancedL = new Mat();
+                    clahe.Apply(channels[0], enhancedL);
+                    enhancedL.CopyTo(channels[0]);
+
+                    using var merged = new Mat();
+                    Cv2.Merge(channels, merged);
+
+                    var dst = new Mat();
+                    Cv2.CvtColor(merged, dst, ColorConversionCodes.Lab2BGR);
+                    return dst;
+                }
+                finally
+                {
+                    foreach (var ch in channels)
+                    {
+                        ch.Dispose();
+                    }
+                }
+            }
+            catch
+            {
+                return src.Clone();
+            }
+        }
+
+        public static bool IsVehicleNoiseBox(OpenCvSharp.Rect plateBox, OpenCvSharp.Rect vehicleBox)
+        {
+            if (plateBox.Width <= 0 || plateBox.Height <= 0)
+                return true;
+
+            float aspectRatio = (float)plateBox.Width / plateBox.Height;
+            if (aspectRatio > 5.2f)
+                return true;
+
+            if (vehicleBox.Width > 0 && plateBox.Width > vehicleBox.Width * 0.45f)
+                return true;
+
+            return false;
         }
 
         private static Mat ApplyGamma(Mat src, float gamma = 1.3f)
@@ -609,6 +837,7 @@ namespace AlprSdk.Engine
             {
                 _yoloDetector.Dispose();
                 _parseqRecognizer.Dispose();
+                _vehicleDetector.Dispose();
                 _isDisposed = true;
             }
             GC.SuppressFinalize(this);

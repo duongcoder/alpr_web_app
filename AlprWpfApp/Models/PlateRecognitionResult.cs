@@ -22,6 +22,14 @@ namespace AlprWpfApp.Models
         public DateTime Timestamp { get; set; } = DateTime.Now;
 
         public Rect? BoundingBox { get; set; }
+        /// <summary>
+        /// Thông tin thân xe mục tiêu phát hiện được trong vùng bàn cân (Vehicle-Guided ROI).
+        /// </summary>
+        public VehicleDetectionBox? DetectedVehicleBox { get; set; }
+        /// <summary>
+        /// Khung ROI động (nửa dưới thân xe) đã tính toán từ phương tiện để tìm biển số.
+        /// </summary>
+        public Rect? ActiveSubRoi { get; set; }
         public BitmapSource? PlateCropImage { get; set; }
         public BitmapSource? FullFrameImage { get; set; }
 

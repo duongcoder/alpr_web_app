@@ -67,7 +67,8 @@ namespace AlprWpfApp.Converters
         public object Convert(object value, Type targetType, object parameter, CultureInfo culture)
         {
             bool isNull = value == null;
-            if (Invert) isNull = !isNull;
+            bool invert = Invert || (parameter?.ToString()?.Equals("invert", StringComparison.OrdinalIgnoreCase) ?? false);
+            if (invert) isNull = !isNull;
             return isNull ? Visibility.Collapsed : Visibility.Visible;
         }
 

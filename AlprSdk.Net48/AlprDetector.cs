@@ -21,6 +21,15 @@ namespace AlprSdk
         private readonly object _syncLock = new();
         private bool _isDisposed;
 
+        /// <summary>
+        /// Bật/tắt kiến trúc ROI Dẫn Hướng Theo Vật Thể (Vehicle-Guided ROI) để định vị nửa dưới thân xe.
+        /// </summary>
+        public bool EnableVehicleGuidedRoi
+        {
+            get => _engine.EnableVehicleGuidedRoi;
+            set => _engine.EnableVehicleGuidedRoi = value;
+        }
+
         static AlprDetector()
         {
             try
@@ -132,7 +141,19 @@ namespace AlprSdk
             if (string.IsNullOrEmpty(resolvedParseq) || !File.Exists(resolvedParseq))
                 throw new FileNotFoundException($"Không tìm thấy file mô hình PARSeq 'parseq.onnx' tại: {modelsPath ?? baseDir}");
 
-            _engine = new AlprPipelineEngine(resolvedYolo, resolvedParseq);
+            string? resolvedVehicle = null;
+            if (!string.IsNullOrWhiteSpace(modelsPath) && Directory.Exists(modelsPath))
+            {
+                string[] vehCandidates =
+                {
+                    Path.Combine(modelsPath, "yolo_vehicle.onnx"),
+                    Path.Combine(modelsPath, "Models", "yolo_vehicle.onnx"),
+                    Path.Combine(modelsPath, "models", "yolo_vehicle.onnx")
+                };
+                resolvedVehicle = vehCandidates.FirstOrDefault(File.Exists);
+            }
+
+            _engine = new AlprPipelineEngine(resolvedYolo, resolvedParseq, resolvedVehicle);
         }
 
         /// <summary>

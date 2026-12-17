@@ -26,7 +26,7 @@
         </Grid.RowDefinitions>
 
         <!-- ================= TOP HEADER BAR ================= -->
-        <Border Grid.Row="0" Background="{StaticResource CardBackgroundBrush}" BorderBrush="{StaticResource CardBorderBrush}" BorderThickness="0,0,0,1" Padding="20,0">
+        <Border Grid.Row="0" Background="{StaticResource CardBackgroundBrush}" BorderBrush="{StaticResource CardBorderBrush}" BorderThickness="0,0,0,1" Padding="14,0">
             <Grid>
                 <Grid.ColumnDefinitions>
                     <ColumnDefinition Width="Auto" />
@@ -36,61 +36,65 @@
 
                 <!-- Logo & App Title -->
                 <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
-                    <Border Width="36" Height="36" CornerRadius="8" Background="{StaticResource PrimaryAccentBrush}" Margin="0,0,12,0">
-                        <TextBlock Text="⚡" FontSize="20" HorizontalAlignment="Center" VerticalAlignment="Center" Foreground="#0F172A" />
+                    <Border Width="34" Height="34" CornerRadius="8" Background="{StaticResource PrimaryAccentBrush}" Margin="0,0,10,0">
+                        <TextBlock Text="⚡" FontSize="18" HorizontalAlignment="Center" VerticalAlignment="Center" Foreground="#0F172A" />
                     </Border>
                     <StackPanel VerticalAlignment="Center">
-                        <TextBlock Text="ALPR PRO NATIVE DESKTOP" FontWeight="Bold" FontSize="16" Foreground="{StaticResource TextPrimaryBrush}" />
-                        <TextBlock Text=".NET 8.0 • YOLOv8 + PARSeq ONNX (&lt; 80ms CPU Offline)" FontSize="11" Foreground="{StaticResource PrimaryAccentBrush}" />
+                        <TextBlock Text="ALPR PRO NATIVE DESKTOP" FontWeight="Bold" FontSize="15" Foreground="{StaticResource TextPrimaryBrush}" />
+                        <TextBlock Text=".NET 10 • YOLOv8 + PARSeq ONNX (&lt; 80ms CPU Offline)" FontSize="10.5" Foreground="{StaticResource PrimaryAccentBrush}" />
                     </StackPanel>
                 </StackPanel>
 
                 <!-- Center Badges -->
-                <StackPanel Grid.Column="1" Orientation="Horizontal" HorizontalAlignment="Center" VerticalAlignment="Center">
+                <StackPanel Grid.Column="1" Orientation="Horizontal" HorizontalAlignment="Center" VerticalAlignment="Center" Margin="8,0">
                     <!-- Camera Status Badge -->
-                    <Border Background="#0F172A" CornerRadius="16" Padding="12,6" Margin="0,0,10,0" BorderBrush="{StaticResource CardBorderBrush}" BorderThickness="1">
+                    <Border Background="#0F172A" CornerRadius="14" Padding="10,5" Margin="0,0,6,0" BorderBrush="{StaticResource CardBorderBrush}" BorderThickness="1">
                         <StackPanel Orientation="Horizontal">
-                            <Ellipse Width="8" Height="8" Margin="0,0,8,0" 
+                            <Ellipse Width="8" Height="8" Margin="0,0,6,0" 
                                      Fill="{Binding IsStreaming, Converter={StaticResource StreamingStatusToColorConverter}}" />
-                            <TextBlock Text="{Binding CameraStatus}" FontSize="12" Foreground="{StaticResource TextPrimaryBrush}" />
+                            <TextBlock Text="{Binding CameraStatus}" FontSize="11.5" Foreground="{StaticResource TextPrimaryBrush}" />
                         </StackPanel>
                     </Border>
 
                     <!-- FPS Badge -->
-                    <Border Background="#0F172A" CornerRadius="16" Padding="12,6" Margin="0,0,10,0" BorderBrush="{StaticResource CardBorderBrush}" BorderThickness="1">
+                    <Border Background="#0F172A" CornerRadius="14" Padding="10,5" Margin="0,0,6,0" BorderBrush="{StaticResource CardBorderBrush}" BorderThickness="1">
                         <StackPanel Orientation="Horizontal">
-                            <TextBlock Text="FPS: " FontSize="12" Foreground="{StaticResource TextSecondaryBrush}" />
-                            <TextBlock Text="{Binding Fps}" FontWeight="Bold" FontSize="12" Foreground="{StaticResource PrimaryAccentBrush}" />
+                            <TextBlock Text="FPS: " FontSize="11.5" Foreground="{StaticResource TextSecondaryBrush}" />
+                            <TextBlock Text="{Binding Fps}" FontWeight="Bold" FontSize="11.5" Foreground="{StaticResource PrimaryAccentBrush}" />
                         </StackPanel>
                     </Border>
 
                     <!-- Target Latency Badge -->
-                    <Border Background="#064E3B" CornerRadius="16" Padding="12,6" BorderBrush="#059669" BorderThickness="1">
+                    <Border Background="#064E3B" CornerRadius="14" Padding="10,5" BorderBrush="#059669" BorderThickness="1">
                         <StackPanel Orientation="Horizontal">
-                            <TextBlock Text="⚡ Toàn trình: " FontSize="12" Foreground="#A7F3D0" />
-                            <TextBlock Text="&lt; 150ms" FontWeight="Bold" FontSize="12" Foreground="#34D399" />
+                            <TextBlock Text="⚡ &lt; 150ms" FontWeight="Bold" FontSize="11.5" Foreground="#34D399" />
                         </StackPanel>
                     </Border>
                 </StackPanel>
 
                 <!-- Right Header Controls -->
                 <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center">
-                    <CheckBox IsChecked="{Binding ShowRoiOverlay}" VerticalAlignment="Center" Margin="0,0,10,0">
-                        <TextBlock Text="🎯 Vùng Cân (ROI)" FontSize="12" Foreground="{StaticResource PrimaryAccentBrush}" Margin="4,0,0,0" />
+                    <CheckBox IsChecked="{Binding ShowRoiOverlay}" VerticalAlignment="Center" Margin="0,0,8,0">
+                        <TextBlock Text="🎯 ROI" FontSize="11.5" Foreground="{StaticResource PrimaryAccentBrush}" Margin="3,0,0,0" />
                     </CheckBox>
-                    <Button Content="🖊 Vẽ ROI Chuột" Command="{Binding ToggleDrawRoiModeCommand}" 
-                            Style="{StaticResource CyanButtonStyle}" Padding="10,6" FontSize="11" Margin="0,0,6,0"
+                    <CheckBox IsChecked="{Binding EnableVehicleGuidedRoi}" VerticalAlignment="Center" Margin="0,0,8,0"
+                              ToolTip="Bật/tắt kiến trúc ROI dẫn hướng theo thân xe (định vị nửa dưới xe tải/ô tô và xe máy bằng yolo_vehicle.onnx)">
+                        <TextBlock Text="🚛 ROI Theo Xe" FontSize="11.5" Foreground="#22D3EE" Margin="3,0,0,0" />
+                    </CheckBox>
+                    <Button Content="🖊 Vẽ ROI" Command="{Binding ToggleDrawRoiModeCommand}" 
+                            Style="{StaticResource CyanButtonStyle}" Padding="8,5" FontSize="11" Margin="0,0,5,0"
                             ToolTip="Bật/tắt chế độ kéo chuột vẽ vùng nhận diện bàn cân trực tiếp trên khung hình" />
                     <Button Content="💾 Lưu ROI" Command="{Binding SaveRoiCommand}" 
-                            Style="{StaticResource SuccessButtonStyle}" Padding="10,6" FontSize="11" Margin="0,0,6,0"
+                            Style="{StaticResource SuccessButtonStyle}" Padding="8,5" FontSize="11" Margin="0,0,5,0"
                             ToolTip="Lưu cấu hình vùng cân vào file roi_config.json" />
                     <Button Content="🔄 Mặc Định" Command="{Binding ResetRoiToDefaultCommand}" 
-                            Style="{StaticResource ModernButtonStyle}" Background="#334155" Padding="10,6" FontSize="11" Margin="0,0,6,0"
+                            Style="{StaticResource ModernButtonStyle}" Background="#334155" Padding="8,5" FontSize="11" Margin="0,0,5,0"
                             ToolTip="Khôi phục vùng nhận diện về mặc định (22%, 10%, 56%, 88%)" />
                     <Button Content="⚙ Slider ROI" Command="{Binding ToggleRoiPanelCommand}" 
-                            Style="{StaticResource ModernButtonStyle}" Background="#1E293B" BorderThickness="1" BorderBrush="{StaticResource CardBorderBrush}" Padding="8,6" FontSize="11" Margin="0,0,12,0" />
-                    <CheckBox IsChecked="{Binding IsAutoInference}" VerticalAlignment="Center" Margin="0,0,10,0">
-                        <TextBlock Text="Tự động nhận diện (Continuous AI)" FontSize="12" Foreground="{StaticResource TextPrimaryBrush}" Margin="4,0,0,0" />
+                            Style="{StaticResource ModernButtonStyle}" Background="#1E293B" BorderThickness="1" BorderBrush="{StaticResource CardBorderBrush}" Padding="8,5" FontSize="11" Margin="0,0,8,0" />
+                    <CheckBox IsChecked="{Binding IsAutoInference}" VerticalAlignment="Center" Margin="0,0,2,0"
+                              ToolTip="Tự động nhận diện liên tục (Continuous AI)">
+                        <TextBlock Text="Tự động AI" FontSize="11.5" Foreground="{StaticResource TextPrimaryBrush}" Margin="3,0,0,0" />
                     </CheckBox>
                 </StackPanel>
             </Grid>
@@ -393,15 +397,18 @@
                                 <Ellipse Width="6" Height="6" Fill="#4B5563" HorizontalAlignment="Left" VerticalAlignment="Bottom" />
                                 <Ellipse Width="6" Height="6" Fill="#4B5563" HorizontalAlignment="Right" VerticalAlignment="Bottom" />
 
-                                <!-- Plate Number Text -->
-                                <TextBlock Text="{Binding LastPlateNumber}" 
-                                           FontFamily="Segoe UI Black, Arial Black, Consolas, Impact" 
-                                           FontSize="32" 
-                                           FontWeight="Black"
-                                           HorizontalAlignment="Center" 
-                                           VerticalAlignment="Center"
-                                           Foreground="{Binding LastPlateColor, Converter={StaticResource PlateColorToForegroundConverter}}" 
-                                           Margin="0,2,0,2" />
+                                <!-- Plate Number Text (tự động thu nhỏ khi là thông báo trạng thái dài, không tràn khung) -->
+                                <Viewbox Stretch="Uniform" StretchDirection="DownOnly" MaxHeight="44" Margin="14,0">
+                                    <TextBlock Text="{Binding LastPlateNumber}" 
+                                               FontFamily="Segoe UI Black, Arial Black, Consolas, Impact" 
+                                               FontSize="32" 
+                                               FontWeight="Black"
+                                               HorizontalAlignment="Center" 
+                                               VerticalAlignment="Center"
+                                               TextAlignment="Center"
+                                               Foreground="{Binding LastPlateColor, Converter={StaticResource PlateColorToForegroundConverter}}" 
+                                               Margin="0,2,0,2" />
+                                </Viewbox>
                             </Grid>
                         </Border>
 

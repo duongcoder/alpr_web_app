@@ -710,7 +710,7 @@ namespace AlprWpfApp.Services.AI
                 int w = cropImg.Cols;
                 float ratio = (float)w / (float)h;
 
-                if (ratio < 2.0f)
+                if (ratio < 2.15f)
                 {
                     return RecognizeSquarePlate(cropImg);
                 }

@@ -4,6 +4,7 @@ using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Text;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Media.Imaging;
@@ -30,6 +31,11 @@ namespace AlprWpfApp.ViewModels
         private readonly Stopwatch _fpsTimer = Stopwatch.StartNew();
         private Mat? _latestRawFrame;
         private readonly object _frameLock = new();
+        private OpenCvSharp.Rect? _latestWinningBox;
+        private OpenCvSharp.Rect? _latestActiveSubRoi;
+        private VehicleDetectionBox? _latestDetectedVehicle;
+        private DateTime _latestOverlayTimestamp = DateTime.MinValue;
+        private readonly SemaphoreSlim _inferenceLock = new(1, 1);
 
         [ObservableProperty]
         private BitmapSource? _liveVideoFrame;
@@ -38,7 +44,10 @@ namespace AlprWpfApp.ViewModels
         private bool _isStreaming;
 
         [ObservableProperty]
-        private bool _isAutoInference = true;
+        private bool _isAutoInference = false;
+
+        [ObservableProperty]
+        private bool _isProcessingFrame;
 
         [ObservableProperty]
         private string _cameraStatus = "Chưa kết nối";
@@ -103,6 +112,9 @@ namespace AlprWpfApp.ViewModels
         private bool _showRoiOverlay = true;
 
         [ObservableProperty]
+        private bool _enableVehicleGuidedRoi = true;
+
+        [ObservableProperty]
         private bool _isDrawingRoiMode = false;
 
         // Cấu hình Vùng nhận diện bàn cân (Scale ROI Tinh Chỉnh)
@@ -161,6 +173,15 @@ namespace AlprWpfApp.ViewModels
             OnPropertyChanged(nameof(IsSourceRtsp));
             OnPropertyChanged(nameof(IsSourceVideo));
             OnPropertyChanged(nameof(IsSourceImage));
+
+            if (value == CameraSourceType.ImageFile)
+            {
+                IsAutoInference = false;
+            }
+            else if (value is CameraSourceType.Webcam or CameraSourceType.RTSP or CameraSourceType.VideoFile)
+            {
+                IsAutoInference = true;
+            }
         }
 
         public ObservableCollection<PlateHistoryItemViewModel> History { get; } = new();
@@ -182,7 +203,8 @@ namespace AlprWpfApp.ViewModels
             // Khởi tạo các services
             _alprEngine = new AlprPipelineEngine(yoloPath, parseqPath)
             {
-                ScaleRoi = new Rect2f(roiConfig.X, roiConfig.Y, roiConfig.Width, roiConfig.Height)
+                ScaleRoi = new Rect2f(roiConfig.X, roiConfig.Y, roiConfig.Width, roiConfig.Height),
+                EnableVehicleGuidedRoi = _enableVehicleGuidedRoi
             };
             _alprWorker = new AlprWorker(_alprEngine)
             {
@@ -228,8 +250,29 @@ namespace AlprWpfApp.ViewModels
                 Application.Current.Dispatcher.InvokeAsync(() => Fps = currentFps);
             }
 
-            // Render hình ảnh lên UI
-            var bmp = OpenCvImageHelper.MatToBitmapSource(frame);
+            // Render hình ảnh lên UI (vẽ kèm ROI, thân xe, Vehicle Sub-ROI và Bounding Box nếu đang bật overlay)
+            BitmapSource? bmp;
+            if (ShowRoiOverlay)
+            {
+                OpenCvSharp.Rect? box = null;
+                OpenCvSharp.Rect? subRoi = null;
+                VehicleDetectionBox? vehicleBox = null;
+                lock (_frameLock)
+                {
+                    if ((DateTime.Now - _latestOverlayTimestamp).TotalSeconds <= 2.0)
+                    {
+                        box = _latestWinningBox;
+                        subRoi = _latestActiveSubRoi;
+                        vehicleBox = _latestDetectedVehicle;
+                    }
+                }
+                using var overlayMat = OpenCvImageHelper.DrawRoiAndPlateOverlay(frame, _alprEngine.ScaleRoi, box, null, ShowRoiOverlay, subRoi, vehicleBox);
+                bmp = OpenCvImageHelper.MatToBitmapSource(overlayMat);
+            }
+            else
+            {
+                bmp = OpenCvImageHelper.MatToBitmapSource(frame);
+            }
             if (bmp != null)
             {
                 Application.Current.Dispatcher.InvokeAsync(() => LiveVideoFrame = bmp);
@@ -249,6 +292,14 @@ namespace AlprWpfApp.ViewModels
         /// </summary>
         public void UpdateUiWithResult(PlateRecognitionResult result)
         {
+            lock (_frameLock)
+            {
+                _latestWinningBox = result.IsSuccess ? result.BoundingBox : null;
+                _latestActiveSubRoi = result.ActiveSubRoi;
+                _latestDetectedVehicle = result.DetectedVehicleBox;
+                _latestOverlayTimestamp = DateTime.Now;
+            }
+
             LastPlateNumber = result.PlateNumber;
             LastPlateColor = result.IsSuccess ? result.PlateColor : "---";
             LastVehicleType = result.IsSuccess ? result.VehicleType : "---";
@@ -300,6 +351,12 @@ namespace AlprWpfApp.ViewModels
             float rh = Math.Clamp(RoiHeight / 100.0f, 0.01f, 1.0f - ry);
 
             _alprEngine.ScaleRoi = new Rect2f(rx, ry, rw, rh);
+            lock (_frameLock)
+            {
+                _latestWinningBox = null;
+                _latestActiveSubRoi = null;
+                _latestDetectedVehicle = null;
+            }
             RefreshCurrentOverlay();
         }
 
@@ -324,6 +381,12 @@ namespace AlprWpfApp.ViewModels
             IsDrawingRoiMode = false;
             ShowRoiOverlay = true;
 
+            lock (_frameLock)
+            {
+                _latestWinningBox = null;
+                _latestActiveSubRoi = null;
+                _latestDetectedVehicle = null;
+            }
             RefreshCurrentOverlay();
         }
 
@@ -382,35 +445,80 @@ namespace AlprWpfApp.ViewModels
             RefreshCurrentOverlay();
         }
 
+        partial void OnEnableVehicleGuidedRoiChanged(bool value)
+        {
+            _alprEngine.EnableVehicleGuidedRoi = value;
+
+            if (!IsStreaming)
+            {
+                Mat? rawCopy = null;
+                lock (_frameLock)
+                {
+                    if (_latestRawFrame != null && !_latestRawFrame.IsDisposed && !_latestRawFrame.Empty())
+                    {
+                        rawCopy = _latestRawFrame.Clone();
+                    }
+                }
+
+                if (rawCopy != null)
+                {
+                    using (rawCopy)
+                    {
+                        ProcessSingleFrame(rawCopy);
+                    }
+                }
+            }
+        }
+
         public void RefreshCurrentOverlay()
         {
             lock (_frameLock)
             {
                 if (_latestRawFrame != null && !_latestRawFrame.IsDisposed && !_latestRawFrame.Empty() && !IsStreaming)
                 {
-                    using var overlayMat = OpenCvImageHelper.DrawRoiAndPlateOverlay(_latestRawFrame, _alprEngine.ScaleRoi, null, null, ShowRoiOverlay);
+                    using var overlayMat = OpenCvImageHelper.DrawRoiAndPlateOverlay(_latestRawFrame, _alprEngine.ScaleRoi, _latestWinningBox, null, ShowRoiOverlay, _latestActiveSubRoi, _latestDetectedVehicle);
                     LiveVideoFrame = OpenCvImageHelper.MatToBitmapSource(overlayMat);
                 }
             }
         }
 
         /// <summary>
-        /// Xử lý trực tiếp 1 khung hình Mat đồng bộ và cập nhật UI ngay lập tức
+        /// Xử lý trực tiếp 1 khung hình Mat đồng bộ và cập nhật UI ngay lập tức (có khóa chống chồng chéo)
         /// </summary>
         public void ProcessSingleFrame(Mat mat)
         {
             if (mat == null || mat.IsDisposed || mat.Empty())
                 return;
 
-            lock (_frameLock)
+            if (!_inferenceLock.Wait(0))
+                return;
+
+            IsProcessingFrame = true;
+            try
             {
-                _latestRawFrame?.Dispose();
-                _latestRawFrame = mat.Clone();
+                ProcessFrameCore(mat, updateRawFrame: true);
+            }
+            finally
+            {
+                IsProcessingFrame = false;
+                _inferenceLock.Release();
+            }
+        }
+
+        private void ProcessFrameCore(Mat mat, bool updateRawFrame)
+        {
+            if (updateRawFrame)
+            {
+                lock (_frameLock)
+                {
+                    _latestRawFrame?.Dispose();
+                    _latestRawFrame = mat.Clone();
+                }
             }
 
             var res = _alprEngine.ProcessFrame(mat);
 
-            using var overlayMat = OpenCvImageHelper.DrawRoiAndPlateOverlay(mat, _alprEngine.ScaleRoi, res.BoundingBox, res.IsSuccess ? res.PlateNumber : null, ShowRoiOverlay);
+            using var overlayMat = OpenCvImageHelper.DrawRoiAndPlateOverlay(mat, _alprEngine.ScaleRoi, res.BoundingBox, res.IsSuccess ? res.PlateNumber : null, ShowRoiOverlay, res.ActiveSubRoi, res.DetectedVehicleBox);
             LiveVideoFrame = OpenCvImageHelper.MatToBitmapSource(overlayMat);
 
             UpdateUiWithResult(res);
@@ -443,34 +551,51 @@ namespace AlprWpfApp.ViewModels
         [RelayCommand]
         public void Snap()
         {
-            Mat? frameToProcess = null;
-            lock (_frameLock)
-            {
-                if (_latestRawFrame != null && !_latestRawFrame.IsDisposed && !_latestRawFrame.Empty())
-                {
-                    frameToProcess = _latestRawFrame.Clone();
-                }
-            }
+            if (!_inferenceLock.Wait(0))
+                return;
 
-            if (frameToProcess != null)
+            IsProcessingFrame = true;
+            try
             {
-                using (frameToProcess)
+                Mat? frameToProcess = null;
+                lock (_frameLock)
                 {
-                    var res = _alprEngine.ProcessFrame(frameToProcess);
-                    UpdateUiWithResult(res);
+                    if (_latestRawFrame != null && !_latestRawFrame.IsDisposed && !_latestRawFrame.Empty())
+                    {
+                        frameToProcess = _latestRawFrame.Clone();
+                    }
+                }
+
+                if (frameToProcess != null)
+                {
+                    using (frameToProcess)
+                    {
+                        var res = _alprEngine.ProcessFrame(frameToProcess);
+                        if (!IsStreaming)
+                        {
+                            using var overlayMat = OpenCvImageHelper.DrawRoiAndPlateOverlay(frameToProcess, _alprEngine.ScaleRoi, res.BoundingBox, res.IsSuccess ? res.PlateNumber : null, ShowRoiOverlay, res.ActiveSubRoi, res.DetectedVehicleBox);
+                            LiveVideoFrame = OpenCvImageHelper.MatToBitmapSource(overlayMat);
+                        }
+                        UpdateUiWithResult(res);
+                    }
+                }
+                else if (!string.IsNullOrEmpty(ImageFilePath) && File.Exists(ImageFilePath))
+                {
+                    using var mat = Cv2.ImRead(ImageFilePath, ImreadModes.Color);
+                    if (!mat.Empty())
+                    {
+                        ProcessFrameCore(mat, updateRawFrame: true);
+                    }
+                }
+                else
+                {
+                    MessageBox.Show("Chưa có khung hình camera hoặc ảnh để nhận diện!\nVui lòng nhấn 'Chọn Ảnh Test' hoặc bắt đầu luồng Camera.", "Thông báo", MessageBoxButton.OK, MessageBoxImage.Information);
                 }
             }
-            else if (!string.IsNullOrEmpty(ImageFilePath) && File.Exists(ImageFilePath))
+            finally
             {
-                using var mat = Cv2.ImRead(ImageFilePath, ImreadModes.Color);
-                if (!mat.Empty())
-                {
-                    ProcessSingleFrame(mat);
-                }
-            }
-            else
-            {
-                MessageBox.Show("Chưa có khung hình camera hoặc ảnh để nhận diện!\nVui lòng nhấn 'Chọn Ảnh Test' hoặc bắt đầu luồng Camera.", "Thông báo", MessageBoxButton.OK, MessageBoxImage.Information);
+                IsProcessingFrame = false;
+                _inferenceLock.Release();
             }
         }
 
@@ -498,7 +623,13 @@ namespace AlprWpfApp.ViewModels
 
             if (dlg.ShowDialog() == true)
             {
+                if (IsStreaming)
+                {
+                    StopCamera();
+                }
+
                 ImageFilePath = dlg.FileName;
+                IsAutoInference = false;
                 SelectedSourceType = CameraSourceType.ImageFile;
 
                 using var mat = Cv2.ImRead(ImageFilePath, ImreadModes.Color);
@@ -536,24 +667,37 @@ namespace AlprWpfApp.ViewModels
             if (TestFolderFiles.Count == 0 || index < 0 || index >= TestFolderFiles.Count)
                 return;
 
-            if (IsStreaming)
-            {
-                StopCamera();
-            }
+            if (!_inferenceLock.Wait(0))
+                return;
 
-            CurrentTestFolderIndex = index;
-            string filePath = TestFolderFiles[index];
-            ImageFilePath = filePath;
-            SelectedSourceType = CameraSourceType.ImageFile;
-            TestFolderProgress = $"{index + 1}/{TestFolderFiles.Count}: {Path.GetFileName(filePath)}";
-
-            if (File.Exists(filePath))
+            IsProcessingFrame = true;
+            try
             {
-                using var mat = Cv2.ImRead(filePath, ImreadModes.Color);
-                if (!mat.Empty())
+                if (IsStreaming)
                 {
-                    ProcessSingleFrame(mat);
+                    StopCamera();
                 }
+
+                CurrentTestFolderIndex = index;
+                string filePath = TestFolderFiles[index];
+                ImageFilePath = filePath;
+                IsAutoInference = false;
+                SelectedSourceType = CameraSourceType.ImageFile;
+                TestFolderProgress = $"{index + 1}/{TestFolderFiles.Count}: {Path.GetFileName(filePath)}";
+
+                if (File.Exists(filePath))
+                {
+                    using var mat = Cv2.ImRead(filePath, ImreadModes.Color);
+                    if (!mat.Empty())
+                    {
+                        ProcessFrameCore(mat, updateRawFrame: true);
+                    }
+                }
+            }
+            finally
+            {
+                IsProcessingFrame = false;
+                _inferenceLock.Release();
             }
         }
 
@@ -588,6 +732,8 @@ namespace AlprWpfApp.ViewModels
 
                 if (files.Count > 0)
                 {
+                    IsAutoInference = false;
+                    SelectedSourceType = CameraSourceType.ImageFile;
                     TestFolderFiles = files;
                     HasTestFolderImages = true;
                     LoadAndRecognizeTestImage(0);
@@ -709,6 +855,7 @@ namespace AlprWpfApp.ViewModels
                 _latestRawFrame?.Dispose();
                 _latestRawFrame = null;
             }
+            _inferenceLock.Dispose();
             GC.SuppressFinalize(this);
         }
     }

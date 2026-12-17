@@ -3078,5 +3078,261 @@ namespace AlprTests
             }
         }
 
+        [Fact]
+        public void TestVehicleGuidedRoi_GeometryAndNoiseFilter()
+        {
+            int imgW = 1280;
+            int imgH = 720;
+
+            // 1. Truck / Car: siết gọn X [10%..90%], Y [48%..94%] kẹp trong biên ảnh gốc
+            var truck = new AlprWpfApp.Models.VehicleDetectionBox
+            {
+                BoundingBox = new OpenCvSharp.Rect(300, 100, 500, 500),
+                Confidence = 0.94f,
+                ClassId = 7,
+                Label = "Truck"
+            };
+            var truckRoi = AlprPipelineEngine.ComputeVehicleGuidedPlateRoi(truck, imgW, imgH);
+            Assert.Equal(300 + (int)Math.Floor(0.10f * 500), truckRoi.X);
+            Assert.Equal(100 + (int)Math.Floor(0.48f * 500), truckRoi.Y);
+            Assert.Equal((int)Math.Ceiling(300 + 0.90f * 500) - truckRoi.X, truckRoi.Width);
+            Assert.Equal((int)Math.Ceiling(100 + 0.94f * 500) - truckRoi.Y, truckRoi.Height);
+            Assert.True(truckRoi.Y >= 340); // Cắt sâu Y >= 48% loại chữ sơn đáy bửng thùng xe
+            Assert.True(truckRoi.Bottom <= 570); // Giới hạn Y <= 94% loại mặt sàn cân
+
+            // Kiểm tra kẹp biên dưới khi xe sát mép đáy ảnh (320 + 0.94*450 = 743 > 720)
+            var bottomCar = new AlprWpfApp.Models.VehicleDetectionBox
+            {
+                BoundingBox = new OpenCvSharp.Rect(400, 320, 400, 450),
+                Confidence = 0.91f,
+                ClassId = 2,
+                Label = "Car"
+            };
+            var bottomCarRoi = AlprPipelineEngine.ComputeVehicleGuidedPlateRoi(bottomCar, imgW, imgH);
+            Assert.True(bottomCarRoi.Bottom <= imgH);
+            Assert.Equal(320 + (int)Math.Floor(0.48f * 450), bottomCarRoi.Y);
+
+            // 2. Motorcycle: X [-5%..105%], Y [25%..103%]
+            var moto = new AlprWpfApp.Models.VehicleDetectionBox
+            {
+                BoundingBox = new OpenCvSharp.Rect(500, 200, 200, 300),
+                Confidence = 0.89f,
+                ClassId = 3,
+                Label = "Motorcycle"
+            };
+            var motoRoi = AlprPipelineEngine.ComputeVehicleGuidedPlateRoi(moto, imgW, imgH);
+            Assert.Equal(500 - 10, motoRoi.X);
+            Assert.Equal(200 + 75, motoRoi.Y);
+            Assert.Equal(220, motoRoi.Width);
+            Assert.Equal(234, motoRoi.Height);
+
+            // 3. Bộ lọc nhiễu lưới tản nhiệt & đèn cản: quá dẹt (> 5.2) hoặc quá rộng (> 45% xe)
+            var validPlate = new OpenCvSharp.Rect(470, 500, 160, 70);          // ratio = 2.28, w = 32% xe
+            var flatGrille = new OpenCvSharp.Rect(420, 420, 220, 35);          // ratio = 6.28 > 5.2
+            var hugeBumperText = new OpenCvSharp.Rect(400, 350, 250, 100);     // w = 250 > 500 * 0.45 = 225
+
+            Assert.False(AlprPipelineEngine.IsVehicleNoiseBox(validPlate, truck.BoundingBox));
+            Assert.True(AlprPipelineEngine.IsVehicleNoiseBox(flatGrille, truck.BoundingBox));
+            Assert.True(AlprPipelineEngine.IsVehicleNoiseBox(hugeBumperText, truck.BoundingBox));
+
+            // 4. SelectTargetVehicle: ưu tiên xe giao ScaleRoi lớn nhất và tin cậy cao nhất
+            var scaleRoi = new Rect2f(0.22f, 0.10f, 0.56f, 0.88f); // X: 282..998, Y: 72..706
+            var vehicles = new List<AlprWpfApp.Models.VehicleDetectionBox>
+            {
+                new() { BoundingBox = new OpenCvSharp.Rect(10, 200, 180, 250), Confidence = 0.99f, ClassId = 7, Label = "Truck" },   // Ngoài ROI
+                new() { BoundingBox = new OpenCvSharp.Rect(350, 150, 450, 480), Confidence = 0.92f, ClassId = 7, Label = "Truck" },  // Trong ROI chính
+                new() { BoundingBox = new OpenCvSharp.Rect(850, 380, 120, 180), Confidence = 0.88f, ClassId = 3, Label = "Motorcycle" }
+            };
+            var selected = VehicleDetector.SelectTargetVehicle(vehicles, scaleRoi, imgW, imgH);
+            Assert.NotNull(selected);
+            Assert.Equal(350, selected!.BoundingBox.X);
+        }
+
+        [Fact]
+        public void TestVehicleGuidedRoi_FallbackToggle_And_ThreeLayerOverlay()
+        {
+            string baseDir = AppDomain.CurrentDomain.BaseDirectory;
+            string yoloPath = Path.Combine(baseDir, "Models", "yolov8_plate.onnx");
+            string parseqPath = Path.Combine(baseDir, "Models", "parseq.onnx");
+            string vehiclePath = Path.Combine(baseDir, "Models", "yolo_vehicle.onnx");
+            if (!File.Exists(yoloPath)) yoloPath = Path.GetFullPath(Path.Combine(baseDir, "..", "..", "..", "..", "models", "yolov8_plate.onnx"));
+            if (!File.Exists(parseqPath)) parseqPath = Path.GetFullPath(Path.Combine(baseDir, "..", "..", "..", "..", "models", "parseq.onnx"));
+            if (!File.Exists(vehiclePath)) vehiclePath = Path.GetFullPath(Path.Combine(baseDir, "..", "..", "..", "..", "models", "yolo_vehicle.onnx"));
+
+            string modelsDir = Path.GetDirectoryName(yoloPath)!;
+            string samplesDir = Path.GetFullPath(Path.Combine(baseDir, "..", "..", "..", "..", "samples"));
+            string truckSample = Path.Combine(samplesDir, "sample_plate_20h.png");
+            string carWhite = Path.Combine(samplesDir, "sample_car_white.png");
+
+            // 1. Xác nhận yolo_vehicle.onnx nạp thành công (opset 14 tương thích ORT 1.18)
+            Assert.True(File.Exists(vehiclePath), $"Không tìm thấy yolo_vehicle.onnx tại {vehiclePath}");
+            using (var vehDet = new VehicleDetector(vehiclePath))
+            {
+                Assert.True(vehDet.IsLoaded);
+            }
+
+            // 2. Fallback an toàn khi không có yolo_vehicle.onnx: không ném lỗi và vẫn nhận diện bình thường
+            using (var fallbackEngine = new AlprPipelineEngine(yoloPath, parseqPath, Path.Combine(baseDir, "nonexistent_vehicle_model.onnx")))
+            {
+                Assert.True(fallbackEngine.IsReady);
+                if (File.Exists(carWhite))
+                {
+                    using var carMat = Cv2.ImRead(carWhite);
+                    var res = fallbackEngine.ProcessFrame(carMat);
+                    Assert.True(res.IsSuccess);
+                    Assert.Equal("30A-123.45", res.PlateNumber);
+                    Assert.Null(res.DetectedVehicleBox);
+                    Assert.Null(res.ActiveSubRoi);
+                }
+            }
+
+            // 3. Kiểm tra EnableVehicleGuidedRoi trên AlprPipelineEngine & AlprDetector
+            using var engine = new AlprPipelineEngine(yoloPath, parseqPath, vehiclePath);
+            Assert.True(engine.IsReady);
+            Assert.True(engine.EnableVehicleGuidedRoi);
+
+            using var sdkDetector = new AlprDetector(modelsDir);
+            Assert.True(sdkDetector.EnableVehicleGuidedRoi);
+            sdkDetector.EnableVehicleGuidedRoi = false;
+            Assert.False(sdkDetector.EnableVehicleGuidedRoi);
+            sdkDetector.EnableVehicleGuidedRoi = true;
+            Assert.True(sdkDetector.EnableVehicleGuidedRoi);
+
+            // 4. Kiểm thử thực tế trên ảnh camera xe ben (nếu có) với EnableVehicleGuidedRoi = true/false
+            string img8Path = @"D:\ALPRProject-main\Resources\CropImg\testimages\InOutImage3  321689  2024_11_05_09_49_14.jpg";
+            string img16Path = @"D:\ALPRProject-main\Resources\CropImg\testimages\InOutImage3  366572  2024_11_05_06_13_59.jpg";
+
+            if (File.Exists(img8Path))
+            {
+                using var mat8 = Cv2.ImRead(img8Path);
+                engine.EnableVehicleGuidedRoi = true;
+                var resVeh = engine.ProcessFrame(mat8);
+                _output.WriteLine($"[VehicleROI ON img8] Plate={resVeh.PlateNumber}, Veh={resVeh.DetectedVehicleBox?.Label} {resVeh.DetectedVehicleBox?.Confidence:F2}, SubRoi={resVeh.ActiveSubRoi}");
+                Assert.True(resVeh.IsSuccess);
+                Assert.Equal("20H-007.54", resVeh.PlateNumber);
+
+                engine.EnableVehicleGuidedRoi = false;
+                var resOff = engine.ProcessFrame(mat8);
+                Assert.True(resOff.IsSuccess);
+                Assert.Null(resOff.DetectedVehicleBox);
+                Assert.Null(resOff.ActiveSubRoi);
+            }
+
+            if (File.Exists(img16Path))
+            {
+                using var mat16 = Cv2.ImRead(img16Path);
+                engine.EnableVehicleGuidedRoi = true;
+                var res16 = engine.ProcessFrame(mat16);
+                _output.WriteLine($"[VehicleROI ON img16] Plate={res16.PlateNumber}, Veh={res16.DetectedVehicleBox?.Label} {res16.DetectedVehicleBox?.Confidence:F2}, SubRoi={res16.ActiveSubRoi}");
+                Assert.True(res16.IsSuccess);
+                Assert.Equal("20C-227.67", res16.PlateNumber);
+            }
+
+            // 5. Kiểm tra vẽ overlay 3 lớp: Thân xe (Cyan đứt) + Vehicle Sub-ROI (Vàng đứt) + Biển số (Xanh lá liền)
+            using var canvas = new Mat(720, 1280, MatType.CV_8UC3, new Scalar(42, 42, 42));
+            var vehBox = new AlprWpfApp.Models.VehicleDetectionBox
+            {
+                BoundingBox = new OpenCvSharp.Rect(320, 110, 520, 500),
+                Confidence = 0.94f,
+                ClassId = 7,
+                Label = "Truck"
+            };
+            var subRoi = AlprPipelineEngine.ComputeVehicleGuidedPlateRoi(vehBox, 1280, 720);
+            var plateBox = new OpenCvSharp.Rect(500, 480, 150, 85);
+            using var overlayMat = OpenCvImageHelper.DrawRoiAndPlateOverlay(
+                canvas, engine.ScaleRoi, plateBox, "20C-235.74", true, subRoi, vehBox);
+            Assert.False(overlayMat.Empty());
+            Assert.NotEqual(new Vec3b(42, 42, 42), overlayMat.At<Vec3b>(vehBox.BoundingBox.Y, vehBox.BoundingBox.X));
+            Assert.NotEqual(new Vec3b(42, 42, 42), overlayMat.At<Vec3b>(subRoi.Y, subRoi.X));
+
+            // 6. Kiểm tra NullToVisibilityConverter với ConverterParameter=invert (ẩn placeholder khi có ảnh)
+            var conv = new AlprWpfApp.Converters.NullToVisibilityConverter();
+            Assert.Equal(System.Windows.Visibility.Visible, conv.Convert(null!, typeof(System.Windows.Visibility), "invert", System.Globalization.CultureInfo.InvariantCulture));
+            Assert.Equal(System.Windows.Visibility.Collapsed, conv.Convert(new object(), typeof(System.Windows.Visibility), "invert", System.Globalization.CultureInfo.InvariantCulture));
+
+            // 7. Ảnh crop nhỏ trực tiếp vẫn hoạt động bình thường
+            if (File.Exists(truckSample))
+            {
+                using var matSmall = Cv2.ImRead(truckSample);
+                engine.EnableVehicleGuidedRoi = true;
+                var resOn = engine.ProcessFrame(matSmall);
+                Assert.True(resOn.IsSuccess);
+                Assert.Null(resOn.ActiveSubRoi);
+            }
+        }
+
+        [Fact]
+        public void TestVehicleGuidedRoi_UndercarriageCoreZoomAndLabClahe_And_AutoAiToggle()
+        {
+            int imgW = 1280;
+            int imgH = 720;
+
+            // 1. Kiểm tra tính tọa độ lõi gầm/cản xe: X [20%..80%], Y [10%..85%] trên vehiclePlateRoi >= 320x240
+            var vehPlateRoi = new OpenCvSharp.Rect(300, 320, 500, 300);
+            var coreRoi = AlprPipelineEngine.ComputeUndercarriageCoreRoi(vehPlateRoi, imgW, imgH);
+            Assert.Equal(300 + (int)Math.Round(500 * 0.20f), coreRoi.X);
+            Assert.Equal(320 + (int)Math.Round(300 * 0.10f), coreRoi.Y);
+            Assert.Equal((int)Math.Round(500 * 0.60f), coreRoi.Width);
+            Assert.Equal((int)Math.Round(300 * 0.75f), coreRoi.Height);
+            Assert.True(coreRoi.Width >= 160 && coreRoi.Height >= 120);
+
+            // Kiểm tra bảo đảm kích thước tối thiểu 160x120 khi vùng nhỏ
+            var smallCore = AlprPipelineEngine.ComputeUndercarriageCoreRoi(new OpenCvSharp.Rect(400, 400, 200, 140), imgW, imgH);
+            Assert.True(smallCore.Width >= 160);
+            Assert.True(smallCore.Height >= 120);
+            Assert.True(smallCore.Right <= imgW && smallCore.Bottom <= imgH);
+
+            // 2. Kiểm tra ApplyLabClahe (clipLimit 3.5, 8x8 trên kênh L của LAB)
+            using (var darkMat = new Mat(240, 320, MatType.CV_8UC3, new Scalar(18, 22, 26)))
+            {
+                Cv2.Rectangle(darkMat, new OpenCvSharp.Rect(90, 90, 140, 60), new Scalar(35, 55, 65), -1);
+                using var enhanced = AlprPipelineEngine.ApplyLabClahe(darkMat, 3.5, 8);
+                Assert.False(enhanced.Empty());
+                Assert.Equal(darkMat.Cols, enhanced.Cols);
+                Assert.Equal(darkMat.Rows, enhanced.Rows);
+                Assert.Equal(MatType.CV_8UC3, enhanced.Type());
+            }
+
+            // 3. Kiểm thử ảnh xe ben gầm tối 540141 (20C-235.74) nếu có trên đĩa
+            string baseDir = AppDomain.CurrentDomain.BaseDirectory;
+            string yoloPath = Path.Combine(baseDir, "Models", "yolov8_plate.onnx");
+            string parseqPath = Path.Combine(baseDir, "Models", "parseq.onnx");
+            string vehiclePath = Path.Combine(baseDir, "Models", "yolo_vehicle.onnx");
+            if (!File.Exists(yoloPath)) yoloPath = Path.GetFullPath(Path.Combine(baseDir, "..", "..", "..", "..", "models", "yolov8_plate.onnx"));
+            if (!File.Exists(parseqPath)) parseqPath = Path.GetFullPath(Path.Combine(baseDir, "..", "..", "..", "..", "models", "parseq.onnx"));
+            if (!File.Exists(vehiclePath)) vehiclePath = Path.GetFullPath(Path.Combine(baseDir, "..", "..", "..", "..", "models", "yolo_vehicle.onnx"));
+
+            string img540141 = @"D:\ALPRProject-main\Resources\CropImg\testimages\InOutImage3  540141  2024_11_05_12_58_20.jpg";
+            if (File.Exists(img540141))
+            {
+                using var engine = new AlprPipelineEngine(yoloPath, parseqPath, vehiclePath);
+                using var mat540 = Cv2.ImRead(img540141);
+                var res540 = engine.ProcessFrame(mat540);
+                _output.WriteLine($"[540141 Dark Truck] Success={res540.IsSuccess}, Plate={res540.PlateNumber}, Veh={res540.DetectedVehicleBox?.Label} {res540.DetectedVehicleBox?.Confidence:F2}, SubRoi={res540.ActiveSubRoi}");
+                Assert.True(res540.IsSuccess);
+                Assert.Equal("20C-235.74", res540.PlateNumber);
+            }
+
+            // 4. Kiểm tra logic tự động bật/tắt Tự động AI theo nguồn đầu vào trong MainViewModel
+            using var vm = new AlprWpfApp.ViewModels.MainViewModel();
+            Assert.Equal(AlprWpfApp.Models.CameraSourceType.ImageFile, vm.SelectedSourceType);
+            Assert.False(vm.IsAutoInference); // Mặc định ImageFile phải tắt Tự động AI
+
+            vm.SelectedSourceType = AlprWpfApp.Models.CameraSourceType.Webcam;
+            Assert.True(vm.IsAutoInference);
+
+            vm.SelectedSourceType = AlprWpfApp.Models.CameraSourceType.ImageFile;
+            Assert.False(vm.IsAutoInference);
+
+            vm.SelectedSourceType = AlprWpfApp.Models.CameraSourceType.RTSP;
+            Assert.True(vm.IsAutoInference);
+
+            vm.IsSourceImage = true;
+            Assert.False(vm.IsAutoInference);
+
+            vm.IsSourceVideo = true;
+            Assert.True(vm.IsAutoInference);
+        }
+
     }
 }
