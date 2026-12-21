@@ -5,8 +5,8 @@ using System.Linq;
 using Microsoft.ML.OnnxRuntime;
 using Microsoft.ML.OnnxRuntime.Tensors;
 using OpenCvSharp;
-using AlprSdk.Models;
 using AlprSdk.Utils;
+using AlprSdk.Models;
 
 namespace AlprSdk.Engine
 {
@@ -60,7 +60,7 @@ namespace AlprSdk.Engine
                 {
                     GraphOptimizationLevel = GraphOptimizationLevel.ORT_ENABLE_ALL,
                     ExecutionMode = ExecutionMode.ORT_SEQUENTIAL,
-                    IntraOpNumThreads = Environment.ProcessorCount,
+                    IntraOpNumThreads = Math.Min(4, Environment.ProcessorCount),
                     InterOpNumThreads = 1
                 };
 
@@ -168,7 +168,7 @@ namespace AlprSdk.Engine
                         float x2 = (cx + w / 2.0f - padLeft) / scale;
                         float y2 = (cy + h / 2.0f - padTop) / scale;
 
-                        // Kẹp biên MathExtensions.Clamp trong phạm vi ảnh gốc
+                        // Kẹp biên Math.Clamp trong phạm vi ảnh gốc
                         x1 = MathExtensions.Clamp(x1, 0f, (float)originalWidth - 1);
                         y1 = MathExtensions.Clamp(y1, 0f, (float)originalHeight - 1);
                         x2 = MathExtensions.Clamp(x2, 0f, (float)originalWidth);

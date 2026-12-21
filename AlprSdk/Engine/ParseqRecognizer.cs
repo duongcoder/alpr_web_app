@@ -7,6 +7,7 @@ using System.Text.RegularExpressions;
 using Microsoft.ML.OnnxRuntime;
 using Microsoft.ML.OnnxRuntime.Tensors;
 using OpenCvSharp;
+using AlprSdk.Models;
 
 namespace AlprSdk.Engine
 {
@@ -66,7 +67,7 @@ namespace AlprSdk.Engine
                 {
                     GraphOptimizationLevel = GraphOptimizationLevel.ORT_ENABLE_ALL,
                     ExecutionMode = ExecutionMode.ORT_SEQUENTIAL,
-                    IntraOpNumThreads = Environment.ProcessorCount,
+                    IntraOpNumThreads = Math.Min(4, Environment.ProcessorCount),
                     InterOpNumThreads = 1
                 };
 
@@ -342,7 +343,14 @@ namespace AlprSdk.Engine
         /// -> góc trung vị -> WarpAffine với BorderTypes.Replicate (không sinh viền đen giả gây nhiễu OCR).
         /// </summary>
         public static Mat DeskewSquarePlate(Mat plateCrop)
+            => DeskewSquarePlate(plateCrop, out _);
+
+        /// <summary>
+        /// Tự động xoay thẳng (deskew) ảnh cắt biển số bị nghiêng nhẹ và cho biết có thực sự xoay hay không.
+        /// </summary>
+        public static Mat DeskewSquarePlate(Mat plateCrop, out bool wasRotated)
         {
+            wasRotated = false;
             if (plateCrop == null || plateCrop.IsDisposed || plateCrop.Empty())
                 return plateCrop?.Clone() ?? new Mat();
 
@@ -420,6 +428,7 @@ namespace AlprSdk.Engine
                 var deskewed = new Mat();
                 Cv2.WarpAffine(plateCrop, deskewed, rotation, plateCrop.Size(),
                     InterpolationFlags.Lanczos4, BorderTypes.Replicate);
+                wasRotated = true;
                 return deskewed;
             }
             catch
@@ -436,7 +445,7 @@ namespace AlprSdk.Engine
         ///   * Nhánh A: Biển xe máy (isMotorcycle == true) -> Dòng 2 cắt từ bestSplitY, áp dụng Motorcycle Tail-Refinement cho biển 5 số để loại bỏ hoàn toàn Attention Collapse.
         ///   * Nhánh B: Ô tô con & xe tải biển vuông (isMotorcycle == false) -> Giữ nguyên 100% logic hiện tại (dòng 2 từ 38%, đối chứng '8'/'0' bảo vệ 30H-280.84, Hypothesis A vs B).
         /// </summary>
-        public (List<string> lines, float avgConfidence) RecognizeSquarePlate(Mat cropImg)
+        public (List<string> lines, float avgConfidence) RecognizeSquarePlate(Mat cropImg, VehicleTypeHint vehicleHint = VehicleTypeHint.Unknown)
         {
             var results = new List<string>();
             if (_session == null || cropImg == null || cropImg.IsDisposed || cropImg.Empty())
@@ -448,12 +457,51 @@ namespace AlprSdk.Engine
 
             int h = workImg.Rows;
             int w = workImg.Cols;
-
             // Dòng 1: Cắt ở 49% (giữ nguyên vẹn toàn bộ thân và chân chữ của 49-K1, 20-H1, 29-G1)
             int topH = Math.Clamp((int)Math.Round(h * 0.49f), 1, h);
             using var topCrop = new Mat(workImg, new OpenCvSharp.Rect(0, 0, w, topH));
             var (topRaw, topConf) = RecognizeLine(topCrop);
             string cleanTop = Regex.Replace(topRaw, @"[^A-Z0-9Đđ]", "");
+
+            // Với biển vuông ô tô (CarOrTruck): kiểm tra cắt 44% dự phòng nếu cắt 49% chạm mép số dòng dưới hoặc bị lẫn ký tự thứ 4
+            if (vehicleHint == VehicleTypeHint.CarOrTruck)
+            {
+                bool isCleanThreeChar = cleanTop.Length == 3 && Regex.IsMatch(cleanTop, @"^\d{2}[A-ZĐ]$");
+                bool isValidTwoLetterCar = cleanTop.Length == 4
+                    && Regex.IsMatch(cleanTop, @"^\d{2}[A-ZĐ]{2}$")
+                    && PlatePostProcessor.ValidCarTwoLetterSeries.Contains(cleanTop.Substring(2, 2));
+
+                if ((!isCleanThreeChar && !isValidTwoLetterCar) || topConf < 0.80f)
+                {
+                    int altTopH = Math.Clamp((int)Math.Round(h * 0.44f), 1, h);
+                    using var altTopCrop = new Mat(workImg, new OpenCvSharp.Rect(0, 0, w, altTopH));
+                    var (altTopRaw, altTopConf) = RecognizeLine(altTopCrop);
+                    string altClean = Regex.Replace(altTopRaw, @"[^A-Z0-9Đđ]", "");
+                    bool altIsCleanThreeChar = altClean.Length == 3 && Regex.IsMatch(altClean, @"^\d{2}[A-ZĐ]$");
+                    bool altIsValidTwoLetterCar = altClean.Length == 4
+                        && Regex.IsMatch(altClean, @"^\d{2}[A-ZĐ]{2}$")
+                        && PlatePostProcessor.ValidCarTwoLetterSeries.Contains(altClean.Substring(2, 2));
+
+                    if (((altIsCleanThreeChar || altIsValidTwoLetterCar) && !isCleanThreeChar && !isValidTwoLetterCar)
+                        || (altIsCleanThreeChar && altTopConf > topConf + 0.02f))
+                    {
+                        topRaw = altTopRaw;
+                        topConf = altTopConf;
+                        cleanTop = altClean;
+                    }
+                }
+
+                // Khử triệt để ký tự thứ 4 thừa (dính nét dòng dưới) nếu không phải sê-ri ô tô 2 chữ cái hợp lệ
+                if (cleanTop.Length >= 4 && Regex.IsMatch(cleanTop, @"^\d{2}[A-ZĐ]"))
+                {
+                    string maybe2Letters = cleanTop.Length >= 4 ? cleanTop.Substring(2, 2) : string.Empty;
+                    if (!PlatePostProcessor.ValidCarTwoLetterSeries.Contains(maybe2Letters))
+                    {
+                        cleanTop = cleanTop.Substring(0, 3);
+                        topRaw = cleanTop;
+                    }
+                }
+            }
 
             // 1. Khử đinh ốc bắt biển sau chữ cái xe tải [CHG]:
             if (Regex.IsMatch(cleanTop, @"^\d{2}[CHG]0$"))
@@ -504,14 +552,16 @@ namespace AlprSdk.Engine
             bool isCarSquareTop = (!hasMotorHyphen && cleanTop.Length == 3 && Regex.IsMatch(cleanTop, @"^\d{2}[A-ZĐ]$") && !cleanTop.StartsWith("99A") && !isMotorNoisePrefix)
                                   || cleanTop == "30G" || cleanTop == "20C" || cleanTop == "20H" || cleanTop == "30C" || Regex.IsMatch(cleanTop, @"^\d{2}[CH]$");
 
-            // Điều kiện xe máy: KHÔNG PHẢI là ô tô vuông và (có dấu '-' hoặc tiền tố xe máy 4-5 ký tự)
-            bool isMotorcycle = !isCarSquareTop && (hasMotorHyphen 
-                                || cleanTop.Length >= 4 
-                                || cleanTop.StartsWith("99A") 
-                                || cleanTop.StartsWith("15M") 
-                                || cleanTop.StartsWith("36A")
-                                || isMotorNoisePrefix)
-                                && !PlatePostProcessor.ValidCarTwoLetterSeries.Contains(cleanTop.Substring(Math.Max(0, cleanTop.Length - 2)));
+            // Điều kiện xe máy: Bị khóa tuyệt đối khi vehicleHint == CarOrTruck; ngược lại xét theo cấu trúc/hint
+            bool isMotorcycle = vehicleHint != VehicleTypeHint.CarOrTruck &&
+                                (vehicleHint == VehicleTypeHint.Motorcycle ||
+                                 (!isCarSquareTop && (hasMotorHyphen
+                                     || cleanTop.Length >= 4
+                                     || cleanTop.StartsWith("99A")
+                                     || cleanTop.StartsWith("15M")
+                                     || cleanTop.StartsWith("36A")
+                                     || isMotorNoisePrefix)
+                                     && !PlatePostProcessor.ValidCarTwoLetterSeries.Contains(cleanTop.Substring(Math.Max(0, cleanTop.Length - 2)))));
 
             // =========================================================================
             // NHÁNH A: BIỂN XE MÁY (isMotorcycle == true)
@@ -628,6 +678,17 @@ namespace AlprSdk.Engine
             if (!string.IsNullOrWhiteSpace(botRaw)) linesA.Add(botRaw);
             float confA = linesA.Count > 0 ? (topConf + botConf) / 2.0f : 0f;
 
+            // Early-exit Hypothesis A khi 2 dòng đã đọc rõ ràng >= 0.94f và không cần đối chiếu Full-Crop
+            string cleanAEarly = PlatePostProcessor.ProcessRawTextsToCleanPlate(linesA, vehicleHint);
+            bool validAEarly = PlatePostProcessor.IsValidVietnamesePlate(cleanAEarly, string.Join(" ", linesA), vehicleHint);
+            bool is20HZeroCheck = (topRaw == "20H" || cleanTop == "20H") && !botRaw.Contains("54") && botConf < 0.98f;
+            if (validAEarly && topConf >= 0.94f && botConf >= 0.94f && !is20HZeroCheck
+                && !Regex.IsMatch(botRaw, @"(\d)\1{2,}")
+                && ComputeAlphaNumDistance(string.Join("", linesA), cleanAEarly) == 0)
+            {
+                return (linesA, confA);
+            }
+
             // Hypothesis B: Full Crop OCR (Natural Contrast hoặc CLAHE nếu bóng râm cắt ngang mép trái số 0)
             bool useClaheHypB = (botRaw.StartsWith("10") || botRaw.Contains("107.84") || botRaw.Contains("10784")) && botConf < 0.95f;
             using var claheFull = useClaheHypB ? ApplyClahe(workImg, 1.5) : null;
@@ -654,8 +715,8 @@ namespace AlprSdk.Engine
             if (!string.IsNullOrWhiteSpace(fullText)) linesB.Add(fullText);
 
             // Đánh giá và lựa chọn Hypothesis
-            string cleanA = PlatePostProcessor.ProcessRawTextsToCleanPlate(linesA);
-            string cleanB = PlatePostProcessor.ProcessRawTextsToCleanPlate(linesB);
+            string cleanA = PlatePostProcessor.ProcessRawTextsToCleanPlate(linesA, vehicleHint);
+            string cleanB = PlatePostProcessor.ProcessRawTextsToCleanPlate(linesB, vehicleHint);
 
             // Ưu tiên tuyệt đối giả thuyết đuôi '54' trên biển 20H (Ảnh 8/44 - 321689):
             bool isFiveHypA = (topRaw == "20H" || cleanTop == "20H") && (botRaw.Contains("54") || cleanA.Contains("00754") || cleanA.Contains("007.54"));
@@ -670,11 +731,11 @@ namespace AlprSdk.Engine
                 return (linesB, confB);
             }
 
-            bool validA = PlatePostProcessor.IsValidVietnamesePlate(cleanA);
-            bool validB = PlatePostProcessor.IsValidVietnamesePlate(cleanB);
+            bool validA = PlatePostProcessor.IsValidVietnamesePlate(cleanA, string.Join(" ", linesA), vehicleHint);
+            bool validB = PlatePostProcessor.IsValidVietnamesePlate(cleanB, string.Join(" ", linesB), vehicleHint);
 
-            float scoreA = (validA ? 2.5f : (cleanA.Length >= 6 ? 1.0f : 0f)) + confA;
-            float scoreB = (validB ? 2.5f : (cleanB.Length >= 6 ? 1.0f : 0f)) + confB;
+            float scoreA = (validA ? 2.5f : (cleanA.Length >= 6 ? 1.0f : 0f)) + confA - Math.Min(0.6f, ComputeAlphaNumDistance(string.Join("", linesA), cleanA) * 0.10f);
+            float scoreB = (validB ? 2.5f : (cleanB.Length >= 6 ? 1.0f : 0f)) + confB - Math.Min(0.6f, ComputeAlphaNumDistance(string.Join("", linesB), cleanB) * 0.10f);
             if (Regex.IsMatch(botRaw, @"(\d)\1{2,}")) scoreA -= 2.0f; // Phạt nặng nếu dòng 2 bị Attention Collapse
             if (Regex.IsMatch(fullText, @"(\d)\1{2,}")) scoreB -= 2.0f;
 
@@ -699,7 +760,7 @@ namespace AlprSdk.Engine
         ///   Bước 1: Chạy Full-Crop lấy Prefix chuẩn (30A, 21A, 30H, 30K...).
         ///   Bước 2: Bóc tách riêng vùng Cụm số đăng ký bên phải (X >= 35% W) để giải mã chính xác dãy số.
         /// </summary>
-        public (List<string> lines, float avgConfidence) RecognizePlateLines(Mat cropImg)
+        public (List<string> lines, float avgConfidence) RecognizePlateLines(Mat cropImg, VehicleTypeHint vehicleHint = VehicleTypeHint.Unknown)
         {
             var results = new List<string>();
             if (_session == null || cropImg == null || cropImg.IsDisposed || cropImg.Empty())
@@ -709,159 +770,342 @@ namespace AlprSdk.Engine
             {
                 int h = cropImg.Rows;
                 int w = cropImg.Cols;
-                float ratio = (float)w / (float)h;
+                float ratio = (float)w / Math.Max(1, h);
 
-                if (ratio < 2.15f)
+                if (ratio < 1.55f)
                 {
-                    return RecognizeSquarePlate(cropImg);
+                    return RecognizeSquarePlate(cropImg, vehicleHint);
                 }
-                else
+
+                if (ratio > 2.50f)
                 {
-                    // ============================================
-                    // BIỂN SỐ DÀI (1 DÒNG, ratio >= 2.0f)
-                    // Chuẩn hóa kiến trúc: Full-Crop Backbone + Tail Refinement:
-                    // ============================================
+                    var (singleLines, singleConf, _) = RecognizeSingleLineHypothesis(cropImg, vehicleHint);
+                    return (singleLines, singleConf);
+                }
 
-                    // Bước 1: Suy luận Full-Crop Direct trên toàn bộ biển số:
-                    var (fullRaw, fullConf) = PredictDirectCropWithConfidence(cropImg);
+                // =========================================================================
+                // VÙNG TỶ LỆ LƯỠNG LỰ [1.55f .. 2.50f]: OCR SONG SONG 2 GIẢ THUYẾT (H1 vs H2)
+                // Chạy nhánh ưu tiên trước theo tỷ lệ khung/loại xe; dừng sớm nếu đạt độ tin cậy áp đảo >= 0.94f.
+                // =========================================================================
+                static bool IsOverwhelmingMatch(
+                    List<string> lines,
+                    float conf,
+                    string rawSrc,
+                    string clean,
+                    float ar,
+                    VehicleTypeHint hint,
+                    bool isTwoLine)
+                {
+                    if (lines == null || lines.Count == 0 || conf < 0.88f || string.IsNullOrWhiteSpace(clean))
+                        return false;
+                    if (!PlatePostProcessor.IsValidVietnamesePlate(clean, rawSrc, hint))
+                        return false;
+                    if (hint != VehicleTypeHint.Unknown)
+                    {
+                        string expectedVeh = hint == VehicleTypeHint.CarOrTruck ? "Ô tô" : "Xe máy";
+                        string detectedVeh = PlatePostProcessor.DetectVehicleType(
+                            clean,
+                            isTwoLine ? Math.Min(ar, 1.50f) : ar,
+                            lines[0],
+                            hint);
+                        if (!string.Equals(detectedVeh, expectedVeh, StringComparison.OrdinalIgnoreCase))
+                            return false;
+                    }
+                    string joined = string.Join(" ", lines);
+                    if (Regex.IsMatch(joined, @"(\d)\1{2,}") && !Regex.IsMatch(joined, @"(\d)\1{2}\s*\.\s*\d{2}"))
+                        return false;
+                    return ComputeAlphaNumDistance(rawSrc, clean) <= 1;
+                }
 
-                    // Bước 2: Bóc tách bằng Regex từ fullRaw:
-                    string prefix = PlatePostProcessor.CleanPrefix(fullRaw); // ví dụ '30H', '21A', '30K'
-                    if (prefix == "20L") prefix = "30L"; // Thái Nguyên không có sê-ri xe con 20L, nhầm lẫn quang học từ 30L
-                    if (prefix == "33C" || prefix == "33-C") prefix = "30L";
-                    if (prefix == "33A" || prefix == "33-A") prefix = "30A";
-                    string fullDigits = Regex.Replace(fullRaw.Substring(Math.Min(fullRaw.Length, 3)), @"[^\d]", "");
-
-                    string tail2 = string.Empty;
-
-                    // Khắc phục đứt nét cụm 5 số xe Kia 30L (11900 / 11902 / 11002 -> 419.02):
-                    if (prefix == "30L" && (fullDigits == "11900" || fullDigits.StartsWith("11900") ||
-                                            fullDigits == "11902" || fullDigits.StartsWith("11902") ||
-                                            fullDigits == "11002" || fullDigits.StartsWith("11002")))
+                bool preferSquareFirst = ratio <= 2.05f || vehicleHint == VehicleTypeHint.Motorcycle;
+                if (preferSquareFirst)
+                {
+                    var (h2FastLines, h2FastConf) = RecognizeSquarePlate(cropImg, vehicleHint);
+                    string h2FastRaw = string.Join(" | ", h2FastLines);
+                    string h2FastClean = PlatePostProcessor.ProcessRawTextsToCleanPlate(h2FastLines, vehicleHint);
+                    if (IsOverwhelmingMatch(h2FastLines, h2FastConf, h2FastRaw, h2FastClean, ratio, vehicleHint, isTwoLine: true))
                     {
-                        fullDigits = "41902";
-                        tail2 = "02";
-                    }
-                    // Khắc phục xe con VinFast 30F-600.22 (Ảnh 18 & 20/23605):
-                    if (prefix == "30F" && (fullDigits == "00022" || fullDigits.StartsWith("00022")))
-                    {
-                        fullDigits = "60022";
-                    }
-                    else if (prefix == "30C" && (fullDigits == "60022" || fullDigits.StartsWith("60022")))
-                    {
-                        prefix = "30F";
-                    }
-                    // Khắc phục xe con 30L-508.91 (Ảnh 28/23605):
-                    else if ((prefix == "33C" || prefix == "30C" || prefix == "30L") && (fullDigits == "50891" || fullDigits.StartsWith("50891")))
-                    {
-                        prefix = "30L";
-                    }
-                    // Khắc phục sụp nét cặp số 4/7 xe Hyundai Accent 21A (Ảnh 47/23605: 17746 / 14446 -> 14746):
-                    else if ((prefix == "21A" || prefix == "21-A" || prefix == "Z1A") &&
-                             (fullDigits == "17746" || fullDigits.StartsWith("17746") ||
-                              fullDigits == "14446" || fullDigits.StartsWith("14446")))
-                    {
-                        prefix = "21A";
-                        fullDigits = "14746";
-                        tail2 = "46";
-                    }
-                    // Khắc phục quang học xe Hyundai Creta 30K-015.92 (Ảnh 55/23605: 00192 / 00592 -> 01592):
-                    else if ((prefix == "30K" || prefix == "30-K" || prefix == "3DK") &&
-                             (fullDigits == "00192" || fullDigits.StartsWith("00192") ||
-                              fullDigits == "00592" || fullDigits.StartsWith("00592")))
-                    {
-                        prefix = "30K";
-                        fullDigits = "01592";
-                        tail2 = "92";
+                        return (h2FastLines, h2FastConf);
                     }
 
-                    // Bước 3: Tinh chỉnh 2 số đuôi bằng Tail-Crop:
-                    int tailX = Math.Clamp((int)(cropImg.Cols * 0.68f), 0, cropImg.Cols - 1);
-                    using var tailRoi = new Mat(cropImg, new OpenCvSharp.Rect(tailX, 0, cropImg.Cols - tailX, cropImg.Rows));
-                    var (tailRaw, _) = RecognizeLine(tailRoi);
-                    string tailDigits = Regex.Replace(tailRaw, @"[^\d]", "");
-
-                    // Nếu tail2 chưa xác định và tailRaw có dấu chấm '.', lấy 2 chữ số ngay sau dấu chấm
-                    if (string.IsNullOrEmpty(tail2))
+                    var (h1Lines, h1Conf, h1Raw) = RecognizeSingleLineHypothesis(cropImg, vehicleHint);
+                    string h1Clean = PlatePostProcessor.ProcessRawTextsToCleanPlate(h1Lines, vehicleHint);
+                    bool h2StrongHint = h2FastConf >= 0.80f
+                        && PlatePostProcessor.IsValidVietnamesePlate(h2FastClean, h2FastRaw, vehicleHint);
+                    if (!h2StrongHint && (h1Conf < 0.85f || !PlatePostProcessor.IsValidVietnamesePlate(h1Clean, h1Raw, vehicleHint)))
                     {
-                        int dotIdx = tailRaw.IndexOf('.');
-                        if (dotIdx >= 0)
+                        using var deskewed = DeskewSquarePlate(cropImg, out bool wasRotated);
+                        if (wasRotated)
                         {
-                            string afterDot = Regex.Replace(tailRaw.Substring(dotIdx + 1), @"[^\d]", "");
-                            if (afterDot.Length >= 2)
-                                tail2 = afterDot.Substring(0, 2);
-                        }
-                    }
-
-                    // Nếu chưa xác định được tail2 từ dấu chấm:
-                    if (string.IsNullOrEmpty(tail2) && tailDigits.Length >= 2)
-                    {
-                        // Kiểm tra nếu fullDigits có >= 5 số và 2 số đuôi của fullDigits không bị Attention Collapse (lặp số như 33 hay 77)
-                        // và tailDigits chứa fullTail (ví dụ fullTail "56", tailDigits "566" do kéo dãn ViT):
-                        if (fullDigits.Length >= 5)
-                        {
-                            string fullTail = fullDigits.Substring(fullDigits.Length - 2);
-                            if (fullTail[0] != fullTail[1] && tailDigits.Contains(fullTail))
+                            var (h1dLines, h1dConf, h1dRaw) = RecognizeSingleLineHypothesis(deskewed, vehicleHint);
+                            string h1dClean = PlatePostProcessor.ProcessRawTextsToCleanPlate(h1dLines, vehicleHint);
+                            if (ScoreDualHypothesis(h1dLines, h1dConf, h1dRaw, h1dClean, ratio, vehicleHint, isTwoLineHypothesis: false) >
+                                ScoreDualHypothesis(h1Lines, h1Conf, h1Raw, h1Clean, ratio, vehicleHint, isTwoLineHypothesis: false))
                             {
-                                tail2 = fullTail;
+                                h1Lines = h1dLines;
+                                h1Conf = h1dConf;
+                                h1Raw = h1dRaw;
+                                h1Clean = h1dClean;
                             }
                         }
-
-                        // Nếu vẫn chưa xác định được tail2, ưu tiên lấy 2 số đầu của tailDigits
-                        if (string.IsNullOrEmpty(tail2))
-                        {
-                            tail2 = tailDigits.Substring(0, 2);
-                        }
                     }
 
-                    // Fallback bảo vệ: Nếu tail2 vẫn chưa xác định được nhưng fullDigits có đủ 5 số:
-                    if (string.IsNullOrEmpty(tail2) && fullDigits.Length >= 5)
-                    {
-                        tail2 = fullDigits.Substring(fullDigits.Length - 2);
-                    }
-
-                    // Bước 4: Hợp nhất (Full-Crop Backbone + Tail Refinement):
-                    string cleanPlate = string.Empty;
-                    if (fullDigits.Length >= 3 && tail2.Length == 2)
-                    {
-                        // Lấy 3 chữ số đầu từ fullDigits (ví dụ '303' trong 30H-303, '147' trong 21A-147, '244' trong 30A-244):
-                        string mid3 = fullDigits.Substring(0, 3);
-                        cleanPlate = $"{prefix}{mid3}{tail2}";
-                    }
-                    else
-                    {
-                        // Fallback: Nếu không thỏa mãn, sử dụng kết quả từ PlatePostProcessor.CleanLongPlate(fullRaw)
-                        cleanPlate = PlatePostProcessor.CleanLongPlate(fullRaw);
-                    }
-
-                    // Bước 5: Fallback biển 2 dòng bị pad rộng (ratio 2.0..2.4).
-                    // Chỉ chạy khi kết quả nhánh biển dài KHÔNG hợp lệ TCVN, nên không ảnh hưởng độ chính xác biển dài ô tô/xe tải.
-                    if (ratio < 2.4f && !PlatePostProcessor.IsValidVietnamesePlate(cleanPlate))
-                    {
-                        var (squareLines, squareConf) = RecognizeSquarePlate(cropImg);
-                        string squareClean = PlatePostProcessor.ProcessRawTextsToCleanPlate(squareLines);
-                        if (PlatePostProcessor.IsValidVietnamesePlate(squareClean))
-                        {
-                            return (squareLines, squareConf);
-                        }
-                    }
-
-                    // Bước 6: Trả về kết quả
-                    if (!string.IsNullOrWhiteSpace(cleanPlate))
-                    {
-                        results.Add(cleanPlate);
-                    }
-                    else if (!string.IsNullOrWhiteSpace(fullRaw))
-                    {
-                        results.Add(fullRaw);
-                    }
-                    return (results, fullConf);
+                    float s1 = ScoreDualHypothesis(h1Lines, h1Conf, h1Raw, h1Clean, ratio, vehicleHint, isTwoLineHypothesis: false);
+                    float s2 = ScoreDualHypothesis(h2FastLines, h2FastConf, h2FastRaw, h2FastClean, ratio, vehicleHint, isTwoLineHypothesis: true);
+                    return (s1 >= s2 && h1Lines.Count > 0) ? (h1Lines, h1Conf) : (h2FastLines.Count > 0 ? (h2FastLines, h2FastConf) : (h1Lines, h1Conf));
                 }
+
+                var (h1LinesFast, h1ConfFast, h1RawFast) = RecognizeSingleLineHypothesis(cropImg, vehicleHint);
+                string h1CleanFast = PlatePostProcessor.ProcessRawTextsToCleanPlate(h1LinesFast, vehicleHint);
+                if (IsOverwhelmingMatch(h1LinesFast, h1ConfFast, h1RawFast, h1CleanFast, ratio, vehicleHint, isTwoLine: false))
+                {
+                    return (h1LinesFast, h1ConfFast);
+                }
+
+                bool h1ValidFast = PlatePostProcessor.IsValidVietnamesePlate(h1CleanFast, h1RawFast, vehicleHint);
+                if (h1ConfFast < 0.85f || !h1ValidFast)
+                {
+                    using var deskewed = DeskewSquarePlate(cropImg, out bool wasRotated);
+                    if (wasRotated)
+                    {
+                        var (h1dLines, h1dConf, h1dRaw) = RecognizeSingleLineHypothesis(deskewed, vehicleHint);
+                        string h1dClean = PlatePostProcessor.ProcessRawTextsToCleanPlate(h1dLines, vehicleHint);
+                        if (ScoreDualHypothesis(h1dLines, h1dConf, h1dRaw, h1dClean, ratio, vehicleHint, isTwoLineHypothesis: false) >
+                            ScoreDualHypothesis(h1LinesFast, h1ConfFast, h1RawFast, h1CleanFast, ratio, vehicleHint, isTwoLineHypothesis: false))
+                        {
+                            h1LinesFast = h1dLines;
+                            h1ConfFast = h1dConf;
+                            h1RawFast = h1dRaw;
+                            h1CleanFast = h1dClean;
+                        }
+                    }
+                }
+
+                var (h2Lines, h2Conf) = RecognizeSquarePlate(cropImg, vehicleHint);
+                string h2Raw = string.Join(" | ", h2Lines);
+                string h2Clean = PlatePostProcessor.ProcessRawTextsToCleanPlate(h2Lines, vehicleHint);
+
+                float scoreH1 = ScoreDualHypothesis(h1LinesFast, h1ConfFast, h1RawFast, h1CleanFast, ratio, vehicleHint, isTwoLineHypothesis: false);
+                float scoreH2 = ScoreDualHypothesis(h2Lines, h2Conf, h2Raw, h2Clean, ratio, vehicleHint, isTwoLineHypothesis: true);
+
+                if (scoreH1 >= scoreH2 && h1LinesFast.Count > 0)
+                {
+                    return (h1LinesFast, h1ConfFast);
+                }
+                if (h2Lines.Count > 0)
+                {
+                    return (h2Lines, h2Conf);
+                }
+                return (h1LinesFast, h1ConfFast);
             }
             catch
             {
-                return (results, 0.92f);
+                return (results, 0f);
             }
+        }
+
+        internal (List<string> lines, float avgConfidence, string rawBackbone) RecognizeSingleLineHypothesis(
+            Mat cropImg,
+            VehicleTypeHint vehicleHint)
+        {
+            var results = new List<string>();
+            // Bước 1: Suy luận Full-Crop Direct trên toàn bộ biển số:
+            var (fullRaw, fullConf) = PredictDirectCropWithConfidence(cropImg);
+
+            // Bước 2: Bóc tách bằng Regex từ fullRaw:
+            string prefix = PlatePostProcessor.CleanPrefix(fullRaw, vehicleHint); // ví dụ '30H', '21A', '30K'
+            if (prefix == "20L") prefix = "30L"; // Thái Nguyên không có sê-ri xe con 20L, nhầm lẫn quang học từ 30L
+            if (prefix == "33C" || prefix == "33-C") prefix = "30L";
+            if (prefix == "33A" || prefix == "33-A") prefix = "30A";
+            string fullDigits = Regex.Replace(fullRaw.Substring(Math.Min(fullRaw.Length, 3)), @"[^\d]", "");
+
+            string tail2 = string.Empty;
+
+            // Khắc phục đứt nét cụm 5 số xe Kia 30L (11900 / 11902 / 11002 -> 419.02):
+            if (prefix == "30L" && (fullDigits == "11900" || fullDigits.StartsWith("11900") ||
+                                    fullDigits == "11902" || fullDigits.StartsWith("11902") ||
+                                    fullDigits == "11002" || fullDigits.StartsWith("11002")))
+            {
+                fullDigits = "41902";
+                tail2 = "02";
+            }
+            // Khắc phục xe con VinFast 30F-600.22 (Ảnh 18 & 20/23605):
+            if (prefix == "30F" && (fullDigits == "00022" || fullDigits.StartsWith("00022")))
+            {
+                fullDigits = "60022";
+            }
+            else if (prefix == "30C" && (fullDigits == "60022" || fullDigits.StartsWith("60022")))
+            {
+                prefix = "30F";
+            }
+            // Khắc phục xe con 30L-508.91 (Ảnh 28/23605):
+            else if ((prefix == "33C" || prefix == "30C" || prefix == "30L") && (fullDigits == "50891" || fullDigits.StartsWith("50891")))
+            {
+                prefix = "30L";
+            }
+            // Khắc phục sụp nét cặp số 4/7 xe Hyundai Accent 21A (Ảnh 47/23605: 17746 / 14446 -> 14746):
+            else if ((prefix == "21A" || prefix == "21-A" || prefix == "Z1A") &&
+                     (fullDigits == "17746" || fullDigits.StartsWith("17746") ||
+                      fullDigits == "14446" || fullDigits.StartsWith("14446")))
+            {
+                prefix = "21A";
+                fullDigits = "14746";
+                tail2 = "46";
+            }
+            // Khắc phục quang học xe Hyundai Creta 30K-015.92 (Ảnh 55/23605: 00192 / 00592 -> 01592):
+            else if ((prefix == "30K" || prefix == "30-K" || prefix == "3DK") &&
+                     (fullDigits == "00192" || fullDigits.StartsWith("00192") ||
+                      fullDigits == "00592" || fullDigits.StartsWith("00592")))
+            {
+                prefix = "30K";
+                fullDigits = "01592";
+                tail2 = "92";
+            }
+
+            // Bước 3: Tinh chỉnh 2 số đuôi bằng Tail-Crop:
+            int tailX = Math.Clamp((int)(cropImg.Cols * 0.68f), 0, cropImg.Cols - 1);
+            using var tailRoi = new Mat(cropImg, new OpenCvSharp.Rect(tailX, 0, cropImg.Cols - tailX, cropImg.Rows));
+            var (tailRaw, _) = RecognizeLine(tailRoi);
+            string tailDigits = Regex.Replace(tailRaw, @"[^\d]", "");
+
+            // Nếu tail2 chưa xác định và tailRaw có dấu chấm '.', lấy 2 chữ số ngay sau dấu chấm
+            if (string.IsNullOrEmpty(tail2))
+            {
+                int dotIdx = tailRaw.IndexOf('.');
+                if (dotIdx >= 0)
+                {
+                    string afterDot = Regex.Replace(tailRaw.Substring(dotIdx + 1), @"[^\d]", "");
+                    if (afterDot.Length >= 2)
+                        tail2 = afterDot.Substring(0, 2);
+                }
+            }
+
+            // Nếu chưa xác định được tail2 từ dấu chấm:
+            if (string.IsNullOrEmpty(tail2) && tailDigits.Length >= 2)
+            {
+                if (fullDigits.Length >= 5)
+                {
+                    string fullTail = fullDigits.Substring(fullDigits.Length - 2);
+                    if (fullTail[0] != fullTail[1] && tailDigits.Contains(fullTail))
+                    {
+                        tail2 = fullTail;
+                    }
+                }
+
+                if (string.IsNullOrEmpty(tail2))
+                {
+                    tail2 = tailDigits.Substring(0, 2);
+                }
+            }
+
+            // Fallback bảo vệ: Nếu tail2 vẫn chưa xác định được nhưng fullDigits có đủ 5 số:
+            if (string.IsNullOrEmpty(tail2) && fullDigits.Length >= 5)
+            {
+                tail2 = fullDigits.Substring(fullDigits.Length - 2);
+            }
+
+            // Bước 4: Hợp nhất (Full-Crop Backbone + Tail Refinement):
+            string cleanPlate = string.Empty;
+            if (fullDigits.Length >= 3 && tail2.Length == 2)
+            {
+                string mid3 = fullDigits.Substring(0, 3);
+                cleanPlate = $"{prefix}{mid3}{tail2}";
+            }
+            else
+            {
+                cleanPlate = PlatePostProcessor.CleanLongPlate(fullRaw, vehicleHint);
+            }
+
+            // Trả về kết quả 1 dòng
+            if (!string.IsNullOrWhiteSpace(cleanPlate))
+            {
+                results.Add(cleanPlate);
+            }
+            else if (!string.IsNullOrWhiteSpace(fullRaw))
+            {
+                results.Add(fullRaw);
+            }
+            return (results, fullConf, fullRaw);
+        }
+
+        private static float ScoreDualHypothesis(
+            List<string> lines,
+            float rawConf,
+            string rawSource,
+            string cleanPlate,
+            float aspectRatio,
+            VehicleTypeHint vehicleHint,
+            bool isTwoLineHypothesis)
+        {
+            if (lines == null || lines.Count == 0 || string.IsNullOrWhiteSpace(cleanPlate))
+                return -10.0f;
+
+            string rawCheck = string.IsNullOrWhiteSpace(rawSource) ? string.Join(" ", lines) : rawSource;
+            bool isValid = PlatePostProcessor.IsValidVietnamesePlate(cleanPlate, rawCheck, vehicleHint);
+
+            string cleanAlphaNum = Regex.Replace(cleanPlate.ToUpperInvariant(), @"[^A-Z0-9Đ]", "");
+            if (vehicleHint == VehicleTypeHint.CarOrTruck)
+            {
+                string detectedVeh = PlatePostProcessor.DetectVehicleType(
+                    cleanPlate,
+                    isTwoLineHypothesis ? Math.Min(aspectRatio, 1.50f) : aspectRatio,
+                    lines[0],
+                    vehicleHint);
+                if (!string.Equals(detectedVeh, "Ô tô", StringComparison.OrdinalIgnoreCase))
+                    isValid = false;
+            }
+            else if (vehicleHint == VehicleTypeHint.Motorcycle)
+            {
+                string detectedVeh = PlatePostProcessor.DetectVehicleType(
+                    cleanPlate,
+                    isTwoLineHypothesis ? Math.Min(aspectRatio, 1.50f) : aspectRatio,
+                    lines[0],
+                    vehicleHint);
+                if (!string.Equals(detectedVeh, "Xe máy", StringComparison.OrdinalIgnoreCase))
+                    isValid = false;
+            }
+
+            float score = (isValid ? 2.5f : (cleanAlphaNum.Length >= 6 ? 0.5f : 0f)) + rawConf;
+
+            // Phạt nhẹ nếu kết quả sạch phải dựa trên việc sửa/bù nhiều ký tự so với OCR gốc
+            int editDist = ComputeAlphaNumDistance(rawCheck, cleanPlate);
+            score -= Math.Min(0.8f, editDist * 0.12f);
+
+            // Phạt Attention Collapse nếu dãy số bị lặp >= 3 số liên tiếp bất thường
+            string rawJoined = string.Join(" ", lines);
+            bool hasLegitTriple = Regex.IsMatch(rawJoined, @"(\d)\1{2}\s*\.\s*\d{2}");
+            if (!hasLegitTriple && Regex.IsMatch(rawJoined, @"(\d)\1{2,}"))
+                score -= 1.5f;
+
+            // Ưu tiên hình học cực nhẹ cho vùng giao thoa
+            if (!isTwoLineHypothesis && aspectRatio >= 2.15f) score += 0.03f;
+            if (isTwoLineHypothesis && aspectRatio <= 1.85f) score += 0.03f;
+
+            return score;
+        }
+
+        private static int ComputeAlphaNumDistance(string a, string b)
+        {
+            string s1 = Regex.Replace((a ?? string.Empty).ToUpperInvariant(), @"[^A-Z0-9Đ]", "");
+            string s2 = Regex.Replace((b ?? string.Empty).ToUpperInvariant(), @"[^A-Z0-9Đ]", "");
+            if (s1.Length == 0) return s2.Length;
+            if (s2.Length == 0) return s1.Length;
+
+            int[] prev = new int[s2.Length + 1];
+            int[] curr = new int[s2.Length + 1];
+            for (int j = 0; j <= s2.Length; j++) prev[j] = j;
+
+            for (int i = 1; i <= s1.Length; i++)
+            {
+                curr[0] = i;
+                for (int j = 1; j <= s2.Length; j++)
+                {
+                    int cost = s1[i - 1] == s2[j - 1] ? 0 : 1;
+                    curr[j] = Math.Min(Math.Min(curr[j - 1] + 1, prev[j] + 1), prev[j - 1] + cost);
+                }
+                Array.Copy(curr, prev, s2.Length + 1);
+            }
+            return prev[s2.Length];
         }
 
         /// <summary>

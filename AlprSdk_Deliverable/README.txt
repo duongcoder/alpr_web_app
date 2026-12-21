@@ -26,9 +26,10 @@ AlprSdk_Deliverable/
 │       └── win-x64/native/
 │           ├── OpenCvSharpExtern.dll
 │           └── onnxruntime.dll
-├── Models/                    # Bộ đôi mô hình AI ONNX
-│   ├── yolov8_plate.onnx      # Model phát hiện vị trí biển số xe (< 25ms)
-│   └── parseq.onnx            # Model nhận diện chữ số OCR (< 30ms)
+├── Models/                    # Bộ 3 mô hình AI ONNX
+│   ├── yolov8_plate.onnx      # Model phát hiện vị trí biển số xe
+│   ├── yolo_vehicle.onnx      # Model định vị thân xe (Vehicle-Guided ROI)
+│   └── parseq.onnx            # Model nhận diện chữ số OCR
 ├── Samples/                   # Ảnh mẫu biển số xe thực tế
 │   ├── sample_truck_20h.png   # Biển số xe tải 20H
 │   └── sample_car_30g.png     # Biển số xe con 30A
@@ -75,13 +76,15 @@ Trong ứng dụng WinForms / WPF / Console của bạn:
 - Raw_plate_text: string (Biển số ký tự liền, VD: "20H00784")
 - Vehicle_type: string ("Ô tô", "Xe tải", "Xe máy")
 - Plate_color: string ("Trắng", "Vàng", "Xanh", "Đỏ")
-- Confidence: float (Độ tin cậy OCR 0 - 100%)
-- Latency_ms: double (Độ trễ toàn trình AI < 80ms)
+- Confidence: float (Độ tin cậy OCR trung thực 0.0 - 99.5% từ RawConfidence * 100, không ép sàn 90%)
+- Latency_ms: double (Độ trễ toàn trình AI, ms)
 - Is_valid: bool (Cờ hợp lệ theo quy chuẩn đăng kiểm VN)
 
 6. LƯU Ý KHI TRIỂN KHAI VẬN HÀNH 24/7 TẠI TRẠM CÂN
 --------------------------------------------------
-- Sao chép toàn bộ file trong thư mục `Bin/` và `Models/` vào thư mục Release của trạm cân.
+- Sao chép toàn bộ file trong thư mục `Bin/` và đủ 3 model trong `Models/` (`yolov8_plate.onnx`, `yolo_vehicle.onnx`, `parseq.onnx`) vào thư mục Release của trạm cân.
+- Thuộc tính tùy chọn mới: `EnableVehicleGuidedRoi` (mặc định `true`), `RawConfidence` và `VehicleTypeHint` (chữ ký `get_plate`/`GetPlate`/`pr_plate` không thay đổi).
+- LƯU Ý ĐỐI TÁC: `Confidence` (`DetectionConfidence`) hiện phản ánh trung thực `RawConfidence * 100` (0.0-99.5%), KHÔNG còn ép sàn 90.0%. Hệ thống đang lọc cứng `Confidence >= 90` nên hạ ngưỡng xuống khoảng 75-85% tùy bài toán.
 - Thư viện đã được khóa đồng bộ đa luồng (Thread-Safe Lock), hỗ trợ gọi đồng thời
   từ nhiều camera (camera trước, camera sau, camera biển phụ).
 - Giải phóng `using var result = ...` hoặc gọi `result.Dispose()` sau khi in phiếu cân

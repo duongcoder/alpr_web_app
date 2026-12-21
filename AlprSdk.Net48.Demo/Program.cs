@@ -18,8 +18,8 @@ namespace AlprSdk.Net48.Demo
             Console.WriteLine("======================================================================\n");
 
             string baseDir = AppDomain.CurrentDomain.BaseDirectory;
-            string modelsDir = ResolvePath(baseDir, "models");
-            string samplesDir = ResolvePath(baseDir, "samples");
+            string modelsDir = ResolvePath(baseDir, "Models", "models");
+            string samplesDir = ResolvePath(baseDir, "Samples", "samples");
 
             Console.WriteLine($"[1] Models folder : {modelsDir}");
             Console.WriteLine($"[2] Samples folder: {samplesDir}\n");
@@ -29,44 +29,38 @@ namespace AlprSdk.Net48.Demo
             {
                 Console.WriteLine("--> AlprDetector khởi tạo thành công!\n");
 
-                string truckImg = Path.Combine(samplesDir, "sample_plate_20h.png");
-                string carImg = Path.Combine(samplesDir, "sample_car_white.png");
+                string truckImg = FirstExisting(samplesDir, "sample_truck_20h.png", "sample_plate_20h.png");
+                string carImg = FirstExisting(samplesDir, "sample_car_30g.png", "sample_car_white.png");
 
-                // Test 1: Xe tải 20H
-                if (File.Exists(truckImg))
+                if (!string.IsNullOrEmpty(truckImg))
                 {
                     Console.WriteLine("--------------------------------------------------");
                     Console.WriteLine($"TEST 1 (System.Drawing.Image): {Path.GetFileName(truckImg)}");
                     using (var img = Image.FromFile(truckImg))
                     using (var result = detector.get_plate(img))
                     {
-                        Console.WriteLine($" * Biển số TCVN   : {result.Plate_text}");
-                        Console.WriteLine($" * Biển số thô    : {result.Raw_plate_text}");
-                        Console.WriteLine($" * Loại xe        : {result.Vehicle_type}");
-                        Console.WriteLine($" * Màu biển       : {result.Plate_color}");
-                        Console.WriteLine($" * Độ tin cậy OCR : {result.Confidence:F1}%");
-                        Console.WriteLine($" * Độ trễ         : {result.Latency_ms:F1} ms");
-                        Console.WriteLine($" * Hợp lệ TCVN    : {result.Is_valid}");
-                        Console.WriteLine($" * Image BBox != null: {result.Image != null}");
-                        Console.WriteLine($" * Crop Plate != null: {result.Image_plate != null}");
+                        PrintResult(result);
+                        Console.WriteLine($" * Image BBox != null : {result.Image != null}");
+                        Console.WriteLine($" * Crop Plate != null : {result.Image_plate != null}");
                     }
                 }
+                else
+                {
+                    Console.WriteLine($"[CẢNH BÁO] Không tìm thấy ảnh xe tải mẫu trong: {samplesDir}");
+                }
 
-                // Test 2: Xe con 30A
-                if (File.Exists(carImg))
+                if (!string.IsNullOrEmpty(carImg))
                 {
                     Console.WriteLine("--------------------------------------------------");
                     Console.WriteLine($"TEST 2 (File Path Overload): {Path.GetFileName(carImg)}");
                     using (var resultCar = detector.get_plate(carImg))
                     {
-                        Console.WriteLine($" * Biển số TCVN   : {resultCar.Plate_text}");
-                        Console.WriteLine($" * Biển số thô    : {resultCar.Raw_plate_text}");
-                        Console.WriteLine($" * Loại xe        : {resultCar.Vehicle_type}");
-                        Console.WriteLine($" * Màu biển       : {resultCar.Plate_color}");
-                        Console.WriteLine($" * Độ tin cậy OCR : {resultCar.Confidence:F1}%");
-                        Console.WriteLine($" * Độ trễ         : {resultCar.Latency_ms:F1} ms");
-                        Console.WriteLine($" * Hợp lệ TCVN    : {resultCar.Is_valid}");
+                        PrintResult(resultCar);
                     }
+                }
+                else
+                {
+                    Console.WriteLine($"[CẢNH BÁO] Không tìm thấy ảnh xe con mẫu trong: {samplesDir}");
                 }
             }
 
@@ -75,21 +69,54 @@ namespace AlprSdk.Net48.Demo
             Console.WriteLine("======================================================================");
         }
 
-        static string ResolvePath(string startDir, string folderName)
+        static void PrintResult(pr_plate result)
+        {
+            Console.WriteLine($" * Biển số TCVN        : {result.Plate_text}");
+            Console.WriteLine($" * Biển số thô         : {result.Raw_plate_text}");
+            Console.WriteLine($" * Loại xe             : {result.Vehicle_type}");
+            Console.WriteLine($" * Màu biển            : {result.Plate_color}");
+            Console.WriteLine($" * DetectionConfidence : {result.Confidence:F1}%");
+            Console.WriteLine($" * RawConfidence (~)   : {result.Confidence / 100.0f:F3}");
+            Console.WriteLine($" * Latency ms          : {result.Latency_ms:F1} ms");
+            Console.WriteLine($" * Hợp lệ TCVN         : {result.Is_valid}");
+        }
+
+        static string FirstExisting(string dir, params string[] names)
+        {
+            foreach (var name in names)
+            {
+                string full = Path.Combine(dir, name);
+                if (File.Exists(full)) return full;
+            }
+            return string.Empty;
+        }
+
+        static string ResolvePath(string startDir, params string[] folderNames)
         {
             string current = startDir;
-            for (int i = 0; i < 6; i++)
+            for (int i = 0; i < 8; i++)
             {
-                string candidate = Path.Combine(current, folderName);
-                if (Directory.Exists(candidate))
+                foreach (var folderName in folderNames)
                 {
-                    return Path.GetFullPath(candidate);
+                    string[] candidates =
+                    {
+                        Path.Combine(current, folderName),
+                        Path.Combine(current, "AlprSdk_Net48_Deliverable", folderName),
+                        Path.Combine(current, "AlprSdk_Deliverable", folderName)
+                    };
+                    foreach (var candidate in candidates)
+                    {
+                        if (Directory.Exists(candidate) && Directory.GetFiles(candidate).Length > 0)
+                        {
+                            return Path.GetFullPath(candidate);
+                        }
+                    }
                 }
                 var parent = Directory.GetParent(current);
                 if (parent == null) break;
                 current = parent.FullName;
             }
-            return Path.GetFullPath(Path.Combine(startDir, folderName));
+            return Path.GetFullPath(Path.Combine(startDir, folderNames[0]));
         }
     }
 }

@@ -24,7 +24,11 @@ namespace AlprSdk.Engine
 
         public Rect2f ScaleRoi { get; set; } = new Rect2f(0.22f, 0.10f, 0.56f, 0.88f);
         public bool EnableVehicleGuidedRoi { get; set; } = true;
+        public bool EnableTrimDarkShadowMargins { get; set; } = true;
         public static readonly HashSet<string> SignboardBlacklist = PlatePostProcessor.SignboardBlacklist;
+
+        // Cache LUT Gamma 0.48 dùng chung (tránh tính lại Math.Pow 256 lần mỗi frame)
+        private static readonly byte[] Gamma048LutBytes = BuildGammaLutBytes(0.48);
 
         public bool IsReady => _yoloDetector.IsLoaded && _parseqRecognizer.IsLoaded;
 
@@ -77,6 +81,7 @@ namespace AlprSdk.Engine
             VehicleDetectionBox? targetVehicle = null;
             OpenCvSharp.Rect? activeSubRoi = null;
             var candidates = new List<(OpenCvSharp.Rect Box, float Score)>();
+            var gammaBoxes = new List<PlateDetectionBox>();
             if (isSmallDirectPlate)
             {
                 candidates.Add((new OpenCvSharp.Rect(0, 0, imgWidth, imgHeight), 0.95f));
@@ -91,13 +96,20 @@ namespace AlprSdk.Engine
                 int roiW = MathExtensions.Clamp((int)Math.Round(imgWidth * ScaleRoi.Width), 1, imgWidth - roiX);
                 int roiH = MathExtensions.Clamp((int)Math.Round(imgHeight * ScaleRoi.Height), 1, imgHeight - roiY);
 
+                // =========================================================================
+                // NHÁNH CHÍNH: VEHICLE-GUIDED ROI (Định vị thân xe -> Cắt nửa dưới tìm biển)
+                // =========================================================================
                 if (EnableVehicleGuidedRoi && _vehicleDetector.IsLoaded)
                 {
-                    var vehicles = _vehicleDetector.Detect(inputFrame, 0.35f, 0.45f);
+                    var vehicles = _vehicleDetector.DetectWithFallback(inputFrame, ScaleRoi, 0.35f, 0.25f, 0.45f);
                     targetVehicle = VehicleDetector.SelectTargetVehicle(vehicles, ScaleRoi, imgWidth, imgHeight);
 
                     if (targetVehicle != null)
                     {
+                        bool isHeavyVehicle = targetVehicle.ClassId == 7 || targetVehicle.ClassId == 5
+                            || string.Equals(targetVehicle.Label, "Truck", StringComparison.OrdinalIgnoreCase)
+                            || string.Equals(targetVehicle.Label, "Bus", StringComparison.OrdinalIgnoreCase);
+
                         var vehiclePlateRoi = ComputeVehicleGuidedPlateRoi(targetVehicle, imgWidth, imgHeight);
                         if (vehiclePlateRoi.Width >= 32 && vehiclePlateRoi.Height >= 32)
                         {
@@ -114,6 +126,7 @@ namespace AlprSdk.Engine
                                     det.BoundingBox.Height
                                 );
 
+                                // Lọc nhiễu lưới tản nhiệt & đèn cản
                                 if (IsVehicleNoiseBox(globalRect, targetVehicle.BoundingBox))
                                     continue;
 
@@ -126,53 +139,106 @@ namespace AlprSdk.Engine
                                 });
                             }
 
-                            // Lượt 2: Zoom lõi gầm/cản + LAB CLAHE khi lượt quét toàn vehiclePlateRoi chưa có kết quả và ROI đủ lớn
-                            if (allDetectedBoxes.Count == 0 && vehiclePlateRoi.Width >= 320 && vehiclePlateRoi.Height >= 240)
+                            // Lượt 2: Zoom lõi gầm/cản + Gamma Correction (0.48) + 2x Upscale (dự phòng LAB CLAHE cuối cùng)
+                            // Hạ cổng kích thước xuống 260x160 để bao phủ xe ben 1280x720 (462x230, 360x210);
+                            // kích hoạt khi chưa có box hoặc xe tải/buýt chỉ có box độ tin cậy thấp < 0.35f.
+                            bool needsCoreZoomRescue = allDetectedBoxes.Count == 0
+                                || (isHeavyVehicle && !allDetectedBoxes.Any(b => b.Confidence >= 0.35f));
+
+                            if (needsCoreZoomRescue && vehiclePlateRoi.Width >= 260 && vehiclePlateRoi.Height >= 160)
                             {
                                 var coreRoi = ComputeUndercarriageCoreRoi(vehiclePlateRoi, imgWidth, imgHeight);
                                 if (coreRoi.Width >= 64 && coreRoi.Height >= 64)
                                 {
+                                    int coreUpscale = (coreRoi.Width <= 420 && coreRoi.Height <= 280) ? 2 : 1;
                                     using var coreMat = new Mat(inputFrame, coreRoi);
-                                    using var claheCore = ApplyLabClahe(coreMat, 3.5, 8);
-                                    var coreDetections = _yoloDetector.Detect(claheCore, Math.Max(yoloConfThreshold, 0.16f));
+                                    using var gamma2xMat = ApplyGammaCorrectionAndUpscale(coreMat, 0.48f, coreUpscale);
+                                    var gammaDetections = _yoloDetector.Detect(gamma2xMat, Math.Max(yoloConfThreshold, 0.16f));
 
-                                    int addedFromCore = 0;
-                                    foreach (var det in coreDetections)
+                                    int addedFromGamma = 0;
+                                    foreach (var det in gammaDetections)
                                     {
-                                        if (IsBoxClipped(det.BoundingBox, coreRoi.Width, coreRoi.Height))
+                                        var unscaledLocal = coreUpscale > 1
+                                            ? new OpenCvSharp.Rect(
+                                                det.BoundingBox.X / coreUpscale,
+                                                det.BoundingBox.Y / coreUpscale,
+                                                Math.Max(1, det.BoundingBox.Width / coreUpscale),
+                                                Math.Max(1, det.BoundingBox.Height / coreUpscale))
+                                            : det.BoundingBox;
+
+                                        if (IsBoxClipped(unscaledLocal, coreRoi.Width, coreRoi.Height))
                                             continue;
 
                                         var globalRect = new OpenCvSharp.Rect(
-                                            det.BoundingBox.X + coreRoi.X,
-                                            det.BoundingBox.Y + coreRoi.Y,
-                                            det.BoundingBox.Width,
-                                            det.BoundingBox.Height
+                                            unscaledLocal.X + coreRoi.X,
+                                            unscaledLocal.Y + coreRoi.Y,
+                                            unscaledLocal.Width,
+                                            unscaledLocal.Height
                                         );
 
                                         if (IsVehicleNoiseBox(globalRect, targetVehicle.BoundingBox))
                                             continue;
 
-                                        allDetectedBoxes.Add(new PlateDetectionBox
+                                        var plateBox = new PlateDetectionBox
                                         {
                                             BoundingBox = globalRect,
                                             Confidence = det.Confidence,
                                             ClassId = det.ClassId,
                                             Label = det.Label
-                                        });
-                                        addedFromCore++;
+                                        };
+                                        allDetectedBoxes.Add(plateBox);
+                                        gammaBoxes.Add(plateBox);
+                                        addedFromGamma++;
                                     }
 
-                                    if (addedFromCore > 0)
+                                    if (addedFromGamma > 0)
                                     {
                                         activeSubRoi = coreRoi;
+                                    }
+                                    else if (allDetectedBoxes.Count == 0)
+                                    {
+                                        // Dự phòng sau cùng bằng LAB CLAHE nếu Gamma 0.48 + 2x chưa bắt được biển
+                                        using var claheCore = ApplyLabClahe(coreMat, 3.5, 8);
+                                        var coreDetections = _yoloDetector.Detect(claheCore, Math.Max(yoloConfThreshold, 0.16f));
+                                        int addedFromCore = 0;
+                                        foreach (var det in coreDetections)
+                                        {
+                                            if (IsBoxClipped(det.BoundingBox, coreRoi.Width, coreRoi.Height))
+                                                continue;
+
+                                            var globalRect = new OpenCvSharp.Rect(
+                                                det.BoundingBox.X + coreRoi.X,
+                                                det.BoundingBox.Y + coreRoi.Y,
+                                                det.BoundingBox.Width,
+                                                det.BoundingBox.Height
+                                            );
+
+                                            if (IsVehicleNoiseBox(globalRect, targetVehicle.BoundingBox))
+                                                continue;
+
+                                            allDetectedBoxes.Add(new PlateDetectionBox
+                                            {
+                                                BoundingBox = globalRect,
+                                                Confidence = det.Confidence,
+                                                ClassId = det.ClassId,
+                                                Label = det.Label
+                                            });
+                                            addedFromCore++;
+                                        }
+
+                                        if (addedFromCore > 0)
+                                        {
+                                            activeSubRoi = coreRoi;
+                                        }
                                     }
                                 }
                             }
 
+                            // Cứu hộ thiếu sáng trực tiếp trên vùng nửa dưới xe (ví dụ gầm tối xe tải ben)
                             if (allDetectedBoxes.Count == 0 && vehiclePlateRoi.Width >= 64 && vehiclePlateRoi.Height >= 64)
                             {
                                 var darkBoxes = new List<PlateDetectionBox>();
-                                RunDarkExposureRescuePasses(inputFrame, vehiclePlateRoi.X, vehiclePlateRoi.Y, vehiclePlateRoi.Width, vehiclePlateRoi.Height, darkBoxes);
+                                RunDarkExposureRescuePasses(inputFrame, vehiclePlateRoi.X, vehiclePlateRoi.Y, vehiclePlateRoi.Width, vehiclePlateRoi.Height, darkBoxes, gammaBoxes);
                                 foreach (var db in darkBoxes)
                                 {
                                     if (!IsVehicleNoiseBox(db.BoundingBox, targetVehicle.BoundingBox))
@@ -185,21 +251,29 @@ namespace AlprSdk.Engine
                     }
                 }
 
-                if (allDetectedBoxes.Count == 0)
+                // =========================================================================
+                // FALLBACK AN TOÀN: Quét chuẩn trên ScaleRoi nếu Vehicle-Guided ROI không có box >= 0.15f
+                // (Tránh để các box nhiễu < 0.15f từ DarkExposureRescue chặn nhầm fallback ScaleRoi)
+                // =========================================================================
+                if (!allDetectedBoxes.Any(b => b.Confidence >= 0.15f))
                 {
                     activeSubRoi = null;
-                    RunStandardScaleRoiDetection(inputFrame, imgWidth, imgHeight, roiX, roiY, roiW, roiH, yoloConfThreshold, allDetectedBoxes, outsideRoiBoxes);
+                    RunStandardScaleRoiDetection(inputFrame, imgWidth, imgHeight, roiX, roiY, roiW, roiH, yoloConfThreshold, allDetectedBoxes, outsideRoiBoxes, gammaBoxes);
                 }
 
+                // R4: Nếu không có box nào trong ScaleRoi, dùng các detection ngoài ROI làm ứng viên dự phòng.
                 if (allDetectedBoxes.Count == 0 && outsideRoiBoxes.Count > 0)
                 {
                     allDetectedBoxes.AddRange(outsideRoiBoxes.Where(b => b.Confidence >= 0.15f));
                 }
 
+                // Hợp nhất (Merge & NMS) các detection
                 var mergedBoxes = YoloDetector.ApplyNms(allDetectedBoxes, 0.45f);
+
+                // Bộ lọc cuối cùng: chỉ giữ box có độ tin cậy >= 0.15f (chấm dứt biển giả từ mặt đường)
                 mergedBoxes = mergedBoxes.Where(b => b.Confidence >= 0.15f).ToList();
 
-                foreach (var box in mergedBoxes)
+                foreach (var box in mergedBoxes.OrderByDescending(b => b.Confidence))
                 {
                     candidates.Add((box.BoundingBox, box.Confidence));
                 }
@@ -227,7 +301,8 @@ namespace AlprSdk.Engine
                     BoundingBox = null,
                     DetectedVehicleBox = targetVehicle,
                     ActiveSubRoi = activeSubRoi,
-                    PlateCropMat = null
+                    PlateCropMat = null,
+                    IsValid = false
                 };
             }
 
@@ -256,24 +331,131 @@ namespace AlprSdk.Engine
                 int w = Math.Min(imgWidth - x, (int)box.Width + padX * 2);
                 int h = Math.Min(imgHeight - y, (int)box.Height + padY * 2);
 
-                using var safeCrop = new Mat(inputFrame, new OpenCvSharp.Rect(x, y, w, h));
-                var (rawLines, ocrConf) = _parseqRecognizer.RecognizePlateLines(safeCrop);
+                VehicleTypeHint vehicleHint = ComputeVehicleTypeHint(targetVehicle, box);
+                bool fromGammaPass = gammaBoxes.Any(g => ComputeIoU(g.BoundingBox, box) > 0.30f);
 
-                // Kiểm tra loại bỏ biển quảng cáo/biển hiệu không phải biển số xe:
-                if (rawLines.Any(l => PlatePostProcessor.SignboardBlacklist.Any(w => l.ToUpperInvariant().Contains(w))))
+                using var origCrop = new Mat(inputFrame, new OpenCvSharp.Rect(x, y, w, h));
+                using var trimmedCandidate = EnableTrimDarkShadowMargins ? TrimDarkShadowMargins(origCrop) : origCrop.Clone();
+
+                int trimmedDx = origCrop.Cols - trimmedCandidate.Cols;
+                int trimmedDy = origCrop.Rows - trimmedCandidate.Rows;
+                bool hasSignificantTrim = EnableTrimDarkShadowMargins && (
+                    trimmedDx >= 6 || trimmedDy >= 6
+                    || trimmedDx >= origCrop.Cols * 0.08
+                    || trimmedDy >= origCrop.Rows * 0.08);
+
+                Mat workingCrop;
+                List<string> rawLines;
+                float ocrConf;
+                string cleanPlate;
+                bool isValidPlate;
+                bool isSignboard;
+
+                if (hasSignificantTrim)
                 {
-                    continue; // Bỏ qua box biển hiệu "SMART PARKING", nhường quyền cho biển số xe thật
+                    // Khi TrimDarkShadowMargins cắt viền tối đáng kể: suy luận trên bản cắt trước, sau đó kiểm tra hoàn nguyên gọn trên bản gốc
+                    var (trimLines, trimConf) = _parseqRecognizer.RecognizePlateLines(trimmedCandidate, vehicleHint);
+                    bool trimSignboard = ContainsSignboardBlacklist(trimLines);
+                    string trimClean = trimSignboard ? string.Empty : PlatePostProcessor.ProcessRawTextsToCleanPlate(trimLines, vehicleHint);
+                    bool trimValid = !trimSignboard && PlatePostProcessor.IsValidVietnamesePlate(trimClean, string.Join(" ", trimLines), vehicleHint);
+
+                    if (trimValid && trimConf >= 0.94f)
+                    {
+                        workingCrop = trimmedCandidate;
+                        rawLines = trimLines;
+                        ocrConf = trimConf;
+                        cleanPlate = trimClean;
+                        isValidPlate = true;
+                        isSignboard = false;
+                    }
+                    else
+                    {
+                        List<string> origLines;
+                        float origConf;
+                        if (trimValid && trimConf >= 0.80f && trimLines.Count == 2)
+                        {
+                            (origLines, origConf) = _parseqRecognizer.RecognizeSquarePlate(origCrop, vehicleHint);
+                        }
+                        else if (trimValid && trimConf >= 0.80f && trimLines.Count == 1)
+                        {
+                            (origLines, origConf, _) = _parseqRecognizer.RecognizeSingleLineHypothesis(origCrop, vehicleHint);
+                        }
+                        else
+                        {
+                            (origLines, origConf) = _parseqRecognizer.RecognizePlateLines(origCrop, vehicleHint);
+                        }
+
+                        bool origSignboard = ContainsSignboardBlacklist(origLines);
+                        string origClean = origSignboard ? string.Empty : PlatePostProcessor.ProcessRawTextsToCleanPlate(origLines, vehicleHint);
+                        bool origValid = !origSignboard && PlatePostProcessor.IsValidVietnamesePlate(origClean, string.Join(" ", origLines), vehicleHint);
+
+                        bool useTrimmed = !trimSignboard && ((trimValid && !origValid) || (trimValid == origValid && trimConf >= origConf));
+                        if (useTrimmed)
+                        {
+                            workingCrop = trimmedCandidate;
+                            rawLines = trimLines;
+                            ocrConf = trimConf;
+                            cleanPlate = trimClean;
+                            isValidPlate = trimValid;
+                            isSignboard = false;
+                        }
+                        else
+                        {
+                            workingCrop = origCrop;
+                            rawLines = origLines;
+                            ocrConf = origConf;
+                            cleanPlate = origClean;
+                            isValidPlate = origValid;
+                            isSignboard = origSignboard;
+                        }
+                    }
+                }
+                else
+                {
+                    var (origLines, origConf) = _parseqRecognizer.RecognizePlateLines(origCrop, vehicleHint);
+                    bool origSignboard = ContainsSignboardBlacklist(origLines);
+                    string origClean = origSignboard ? string.Empty : PlatePostProcessor.ProcessRawTextsToCleanPlate(origLines, vehicleHint);
+                    bool origValid = !origSignboard && PlatePostProcessor.IsValidVietnamesePlate(origClean, string.Join(" ", origLines), vehicleHint);
+
+                    workingCrop = origCrop;
+                    rawLines = origLines;
+                    ocrConf = origConf;
+                    cleanPlate = origClean;
+                    isValidPlate = origValid;
+                    isSignboard = origSignboard;
                 }
 
-                string cleanPlate = PlatePostProcessor.ProcessRawTextsToCleanPlate(rawLines);
-                bool isValidPlate = PlatePostProcessor.IsValidVietnamesePlate(cleanPlate);
+                if (isSignboard)
+                {
+                    continue;
+                }
 
-                // Nếu OCR lần 1 ra confidence thấp trong khoảng [0.20f..0.35f] hoặc parse ra chuỗi chưa chuẩn:
+                // Chỉ đối chiếu bản crop Gamma 0.48 khi kết quả hiện tại chưa hợp lệ hoặc độ tin cậy < 0.84f
+                if (!isValidPlate || ocrConf < 0.84f)
+                {
+                    int scaleFactor = (workingCrop.Cols < 120 || workingCrop.Rows < 60) ? 2 : 1;
+                    using var gammaCrop = ApplyGammaCorrectionAndUpscale(workingCrop, 0.48f, scaleFactor);
+                    var (gammaLines, gammaConf) = _parseqRecognizer.RecognizePlateLines(gammaCrop, vehicleHint);
+                    if (!ContainsSignboardBlacklist(gammaLines))
+                    {
+                        string gammaClean = PlatePostProcessor.ProcessRawTextsToCleanPlate(gammaLines, vehicleHint);
+                        bool gammaValid = PlatePostProcessor.IsValidVietnamesePlate(gammaClean, string.Join(" ", gammaLines), vehicleHint);
+                        if ((gammaValid && !isValidPlate && gammaConf >= 0.55f)
+                            || (gammaValid == isValidPlate && gammaConf > ocrConf + 0.01f))
+                        {
+                            rawLines = gammaLines;
+                            ocrConf = gammaConf;
+                            cleanPlate = gammaClean;
+                            isValidPlate = gammaValid;
+                        }
+                    }
+                }
+
+                // Nếu OCR vẫn chưa đạt hoặc chưa chuẩn TCVN: thử cân bằng sáng Min-Max Normalization + CLAHE
                 if ((ocrConf < 0.35f || !isValidPlate) && candidate.Score >= 0.20f)
                 {
-                    // Kích hoạt cân bằng sáng Min-Max Normalization (Stretch Contrast) kết hợp CLAHE phục hồi tương phản cục bộ:
                     using var gray = new Mat();
-                    Cv2.CvtColor(safeCrop, gray, ColorConversionCodes.BGR2GRAY);
+                    Cv2.CvtColor(workingCrop, gray, ColorConversionCodes.BGR2GRAY);
 
                     using var normalized = new Mat();
                     Cv2.Normalize(gray, normalized, 0, 255, NormTypes.MinMax);
@@ -285,14 +467,13 @@ namespace AlprSdk.Engine
                     using var bgrEnhanced = new Mat();
                     Cv2.CvtColor(enhancedCrop, bgrEnhanced, ColorConversionCodes.GRAY2BGR);
 
-                    // Chạy lại OCR trên ảnh tăng cường:
-                    var (retryLines, retryConf) = _parseqRecognizer.RecognizePlateLines(bgrEnhanced);
-                    if (retryLines.Any(l => PlatePostProcessor.SignboardBlacklist.Any(w => l.ToUpperInvariant().Contains(w))))
+                    var (retryLines, retryConf) = _parseqRecognizer.RecognizePlateLines(bgrEnhanced, vehicleHint);
+                    if (ContainsSignboardBlacklist(retryLines))
                     {
                         continue;
                     }
-                    string retryClean = PlatePostProcessor.ProcessRawTextsToCleanPlate(retryLines);
-                    bool retryValid = PlatePostProcessor.IsValidVietnamesePlate(retryClean);
+                    string retryClean = PlatePostProcessor.ProcessRawTextsToCleanPlate(retryLines, vehicleHint);
+                    bool retryValid = PlatePostProcessor.IsValidVietnamesePlate(retryClean, string.Join(" ", retryLines), vehicleHint);
 
                     if ((retryValid && !isValidPlate) || (retryConf > ocrConf && retryValid == isValidPlate))
                     {
@@ -303,40 +484,45 @@ namespace AlprSdk.Engine
                     }
                 }
 
-
-
-                // Lọc bỏ kết quả rác (Gatekeeper):
-                // Chấp nhận mọi kết quả hợp lệ với ocrConfidence >= 0.05f (Ảnh 16/44 - rạng sáng):
-                if (!isValidPlate || ocrConf < 0.05f || cleanPlate == "TOEO")
+                // Bộ lọc đa tín hiệu loại bỏ tấm chắn bùn cao su / vùng gầm tối phi biển số & kết quả quá mờ
+                if (!isValidPlate || cleanPlate == "TOEO" || IsLowQualityMudguardOrNoiseRegion(workingCrop, candidate.Score, ocrConf, rawLines, cleanPlate))
                 {
-                    // Bỏ qua box rác này, tiếp tục duyệt box khác hoặc báo không phát hiện biển hợp lệ
                     continue;
                 }
 
-                // Quét đa box (Multi-box evaluation):
-                // Sắp xếp ưu tiên: (isValidPlate ? 1.0f : 0.0f) * ocrConfidence * yoloScore
-                float candidateScore = (isValidPlate ? 1.0f : 0.0f) * ocrConf * candidate.Score;
+                // Chấm điểm ứng viên bằng RawConfidence thực tế (không bị nhiễu bởi mức 0.90f cố định)
+                int rewriteDist = ComputeAlphaNumEditDistance(string.Join("", rawLines), cleanPlate);
+                float candidateScore = (isValidPlate ? 1.0f : 0.0f) * ocrConf * Math.Max(0.15f, candidate.Score)
+                    - Math.Min(0.15f, rewriteDist * 0.02f);
 
                 if (candidateScore > highestCandidateScore)
                 {
                     highestCandidateScore = candidateScore;
                     bestBox = new OpenCvSharp.Rect(x, y, w, h);
                     bestCrop?.Dispose();
-                    bestCrop = safeCrop.Clone();
+                    bestCrop = workingCrop.Clone();
                     bestCleanPlate = cleanPlate;
                     bestRawLines = rawLines;
                     bestOcrConf = ocrConf;
                     bestIsValid = isValidPlate;
-                    float cropRatio = (float)w / Math.Max(1, h);
+                    float cropRatio = (float)workingCrop.Cols / Math.Max(1, workingCrop.Rows);
                     string? line1 = (rawLines != null && rawLines.Count > 0) ? rawLines[0] : null;
                     string detectedVehicleType;
                     string detectedPlateColor;
 
-                    if (cropRatio > 1.8f)
+                    if (vehicleHint == VehicleTypeHint.CarOrTruck)
                     {
-                        // Biển dài 1 dòng mặc định là Ô tô, nhưng nhường quyền cho chữ ký biển xe máy 2 dòng
-                        // bị pad rộng ('99-E1 222.68' có thể có ratio > 1.8 sau khi mở lề bounding box).
-                        string ratioVehicleType = PlatePostProcessor.DetectVehicleType(cleanPlate, cropRatio, line1);
+                        detectedVehicleType = "Ô tô";
+                        detectedPlateColor = PlatePostProcessor.DetectPlateColor(workingCrop, detectedVehicleType, cleanPlate);
+                    }
+                    else if (vehicleHint == VehicleTypeHint.Motorcycle)
+                    {
+                        detectedVehicleType = "Xe máy";
+                        detectedPlateColor = "Trắng";
+                    }
+                    else if (cropRatio > 1.8f)
+                    {
+                        string ratioVehicleType = PlatePostProcessor.DetectVehicleType(cleanPlate, cropRatio, line1, vehicleHint);
                         if (string.Equals(ratioVehicleType, "Xe máy", StringComparison.OrdinalIgnoreCase))
                         {
                             detectedVehicleType = "Xe máy";
@@ -345,12 +531,12 @@ namespace AlprSdk.Engine
                         else
                         {
                             detectedVehicleType = "Ô tô";
-                            detectedPlateColor = PlatePostProcessor.DetectPlateColor(safeCrop, detectedVehicleType, cleanPlate);
+                            detectedPlateColor = PlatePostProcessor.DetectPlateColor(workingCrop, detectedVehicleType, cleanPlate);
                         }
                     }
                     else
                     {
-                        detectedVehicleType = PlatePostProcessor.DetectVehicleType(cleanPlate, cropRatio, line1);
+                        detectedVehicleType = PlatePostProcessor.DetectVehicleType(cleanPlate, cropRatio, line1, vehicleHint);
 
                         // Phân loại phương tiện và màu biển cho biển 2 dòng:
                         string cleanL1 = !string.IsNullOrWhiteSpace(line1) ? Regex.Replace(line1, @"[^A-Z0-9Đđ]", "") : string.Empty;
@@ -396,12 +582,18 @@ namespace AlprSdk.Engine
                         else
                         {
                             detectedVehicleType = "Ô tô";
-                            detectedPlateColor = PlatePostProcessor.DetectPlateColor(safeCrop, detectedVehicleType, cleanPlate);
+                            detectedPlateColor = PlatePostProcessor.DetectPlateColor(workingCrop, detectedVehicleType, cleanPlate);
                         }
                     }
 
                     bestVehicleType = detectedVehicleType;
                     bestPlateColor = detectedPlateColor;
+
+                    // Early-exit: đã có biển hợp lệ TCVN độ tin cậy thực >= 0.85f và ít sai khác -> dừng xét thêm ứng viên
+                    if (bestIsValid && bestOcrConf >= 0.85f && rewriteDist <= 2)
+                    {
+                        break;
+                    }
                 }
             }
 
@@ -412,17 +604,15 @@ namespace AlprSdk.Engine
 
 
 
-            bool isSuccess = bestCrop != null && !string.IsNullOrEmpty(bestCleanPlate) && bestIsValid && bestOcrConf >= 0.05f && bestCleanPlate != "TOEO";
-            float displayConf = isSuccess ? MathExtensions.Clamp(bestOcrConf * 100.0f, 90.0f, 99.5f) : 0f;
+            bool isSuccess = bestCrop != null && !string.IsNullOrEmpty(bestCleanPlate) && bestIsValid && bestOcrConf >= 0.55f && bestCleanPlate != "TOEO";
+            float displayConf = isSuccess ? (float)Math.Round(MathExtensions.Clamp(bestOcrConf * 100.0f, 0.0f, 99.5f), 1) : 0f;
 
             Mat? resultCropMat = null;
-            if (isSuccess && bestCrop != null && !bestCrop.IsDisposed && !bestCrop.Empty())
+            if (isSuccess && bestCrop != null)
             {
                 resultCropMat = bestCrop.Clone();
             }
             bestCrop?.Dispose();
-
-            bool isStandardValid = isSuccess && PlatePostProcessor.IsValidVietnamesePlate(bestCleanPlate);
 
             return new PlateRecognitionResult
             {
@@ -432,6 +622,7 @@ namespace AlprSdk.Engine
                 VehicleType = isSuccess ? bestVehicleType : "Không xác định",
                 PlateColor = isSuccess ? bestPlateColor : "Không xác định",
                 DetectionConfidence = displayConf,
+                RawConfidence = isSuccess ? bestOcrConf : 0f,
                 YoloInferenceMs = yoloMs,
                 ParseqInferenceMs = parseqMs,
                 TotalProcessingMs = totalMs,
@@ -441,7 +632,7 @@ namespace AlprSdk.Engine
                 DetectedVehicleBox = targetVehicle,
                 ActiveSubRoi = activeSubRoi,
                 PlateCropMat = resultCropMat,
-                IsValid = isStandardValid
+                IsValid = isSuccess
             };
         }
 
@@ -451,48 +642,64 @@ namespace AlprSdk.Engine
             int roiX, int roiY, int roiW, int roiH,
             float yoloConfThreshold,
             List<PlateDetectionBox> allDetectedBoxes,
-            List<PlateDetectionBox> outsideRoiBoxes)
+            List<PlateDetectionBox> outsideRoiBoxes,
+            List<PlateDetectionBox>? gammaBoxes = null)
         {
-            var fullDetections = _yoloDetector.Detect(inputFrame, yoloConfThreshold);
-            foreach (var det in fullDetections)
-            {
-                float normCenterX = (det.BoundingBox.X + det.BoundingBox.Width / 2.0f) / (float)imgWidth;
-                float normCenterY = (det.BoundingBox.Y + det.BoundingBox.Height / 2.0f) / (float)imgHeight;
-
-                bool isInsideRoi = (normCenterX >= ScaleRoi.X && normCenterX <= (ScaleRoi.X + ScaleRoi.Width) &&
-                                    normCenterY >= ScaleRoi.Y && normCenterY <= (ScaleRoi.Y + ScaleRoi.Height));
-
-                if (isInsideRoi)
-                    allDetectedBoxes.Add(det);
-                else
-                    outsideRoiBoxes.Add(det);
-            }
-
+            // Rào chắn cảnh phẳng / bàn cân trống: bỏ qua các lượt rescue/zoom nặng khi vùng cân gần như đồng nhất (stddev < 10)
+            bool isFlatRoi = false;
             if (roiW >= 64 && roiH >= 64)
             {
                 using var roiFrame = new Mat(inputFrame, new OpenCvSharp.Rect(roiX, roiY, roiW, roiH));
-                var roiDetections = _yoloDetector.Detect(roiFrame, yoloConfThreshold);
-                foreach (var det in roiDetections)
+                isFlatRoi = IsFlatOrEmptyRegion(roiFrame);
+                if (!isFlatRoi)
                 {
-                    var globalRect = new OpenCvSharp.Rect(
-                        det.BoundingBox.X + roiX,
-                        det.BoundingBox.Y + roiY,
-                        det.BoundingBox.Width,
-                        det.BoundingBox.Height
-                    );
-
-                    allDetectedBoxes.Add(new PlateDetectionBox
+                    var roiDetections = _yoloDetector.Detect(roiFrame, yoloConfThreshold);
+                    foreach (var det in roiDetections)
                     {
-                        BoundingBox = globalRect,
-                        Confidence = det.Confidence,
-                        ClassId = det.ClassId,
-                        Label = det.Label
-                    });
+                        var globalRect = new OpenCvSharp.Rect(
+                            det.BoundingBox.X + roiX,
+                            det.BoundingBox.Y + roiY,
+                            det.BoundingBox.Width,
+                            det.BoundingBox.Height
+                        );
+
+                        allDetectedBoxes.Add(new PlateDetectionBox
+                        {
+                            BoundingBox = globalRect,
+                            Confidence = det.Confidence,
+                            ClassId = det.ClassId,
+                            Label = det.Label
+                        });
+                    }
                 }
             }
 
-            RunDarkExposureRescuePasses(inputFrame, roiX, roiY, roiW, roiH, allDetectedBoxes);
+            if (isFlatRoi)
+                return;
 
+            // Stream 1: Full Frame chỉ chạy khi ScaleRoi hẹp (< 75% diện tích khung) và chưa có kết quả trong ScaleRoi
+            if (allDetectedBoxes.Count == 0 && (ScaleRoi.Width * ScaleRoi.Height) < 0.75f)
+            {
+                var fullDetections = _yoloDetector.Detect(inputFrame, yoloConfThreshold);
+                foreach (var det in fullDetections)
+                {
+                    float normCenterX = (det.BoundingBox.X + det.BoundingBox.Width / 2.0f) / (float)imgWidth;
+                    float normCenterY = (det.BoundingBox.Y + det.BoundingBox.Height / 2.0f) / (float)imgHeight;
+
+                    bool isInsideRoi = (normCenterX >= ScaleRoi.X && normCenterX <= (ScaleRoi.X + ScaleRoi.Width) &&
+                                        normCenterY >= ScaleRoi.Y && normCenterY <= (ScaleRoi.Y + ScaleRoi.Height));
+
+                    if (isInsideRoi)
+                        allDetectedBoxes.Add(det);
+                    else
+                        outsideRoiBoxes.Add(det);
+                }
+            }
+
+            // Cứu hộ thiếu sáng trên ScaleRoi (Pass 2 & Pass 3)
+            RunDarkExposureRescuePasses(inputFrame, roiX, roiY, roiW, roiH, allDetectedBoxes, gammaBoxes);
+
+            // Center-ROI Zoom Pass (nếu chưa có box >= 0.45f)
             bool hasConfidentBox = allDetectedBoxes.Any(b => b.Confidence >= 0.45f);
             if (!hasConfidentBox && roiW >= 64 && roiH >= 64)
             {
@@ -544,6 +751,7 @@ namespace AlprSdk.Engine
                 }
             }
 
+            // Wide-Core Zoom Pass (nếu vẫn chưa có box >= 0.28f)
             if (!allDetectedBoxes.Any(b => b.Confidence >= 0.28f) && roiW >= 64 && roiH >= 64)
             {
                 int wideX = (int)Math.Round(roiX + roiW * 0.15);
@@ -590,15 +798,15 @@ namespace AlprSdk.Engine
         private void RunDarkExposureRescuePasses(
             Mat inputFrame,
             int roiX, int roiY, int roiW, int roiH,
-            List<PlateDetectionBox> allDetectedBoxes)
+            List<PlateDetectionBox> allDetectedBoxes,
+            List<PlateDetectionBox>? gammaBoxes = null)
         {
             if (allDetectedBoxes.Count == 0 && roiW >= 64 && roiH >= 64)
             {
                 using var rawRoi = new Mat(inputFrame, new OpenCvSharp.Rect(roiX, roiY, roiW, roiH));
-                using var claheRoi = ParseqRecognizer.ApplyClahe(rawRoi, 4.0);
-                using var gammaRoi = ApplyGamma(claheRoi, 1.4f);
+                using var gammaRoi = ApplyGammaCorrectionAndUpscale(rawRoi, 0.48f, 1);
 
-                var pass2Detections = _yoloDetector.Detect(gammaRoi, 0.10f);
+                var pass2Detections = _yoloDetector.Detect(gammaRoi, 0.12f);
                 foreach (var det in pass2Detections)
                 {
                     var globalRect = new OpenCvSharp.Rect(
@@ -608,13 +816,40 @@ namespace AlprSdk.Engine
                         det.BoundingBox.Height
                     );
 
-                    allDetectedBoxes.Add(new PlateDetectionBox
+                    var pb = new PlateDetectionBox
                     {
                         BoundingBox = globalRect,
                         Confidence = det.Confidence,
                         ClassId = det.ClassId,
                         Label = det.Label
-                    });
+                    };
+                    allDetectedBoxes.Add(pb);
+                    gammaBoxes?.Add(pb);
+                }
+
+                if (allDetectedBoxes.Count == 0)
+                {
+                    using var claheRoi = ParseqRecognizer.ApplyClahe(rawRoi, 4.0);
+                    using var legacyGammaRoi = ApplyGamma(claheRoi, 1.4f);
+
+                    var clahePass2Detections = _yoloDetector.Detect(legacyGammaRoi, 0.10f);
+                    foreach (var det in clahePass2Detections)
+                    {
+                        var globalRect = new OpenCvSharp.Rect(
+                            det.BoundingBox.X + roiX,
+                            det.BoundingBox.Y + roiY,
+                            det.BoundingBox.Width,
+                            det.BoundingBox.Height
+                        );
+
+                        allDetectedBoxes.Add(new PlateDetectionBox
+                        {
+                            BoundingBox = globalRect,
+                            Confidence = det.Confidence,
+                            ClassId = det.ClassId,
+                            Label = det.Label
+                        });
+                    }
                 }
             }
 
@@ -628,12 +863,9 @@ namespace AlprSdk.Engine
                 if (subRoiW >= 32 && subRoiH >= 32)
                 {
                     using var subRoi = new Mat(inputFrame, new OpenCvSharp.Rect(subRoiX, subRoiY, subRoiW, subRoiH));
-                    using var resizedSub = new Mat();
-                    Cv2.Resize(subRoi, resizedSub, new OpenCvSharp.Size(subRoiW * 2, subRoiH * 2), 0, 0, InterpolationFlags.Cubic);
-                    using var claheSub = ParseqRecognizer.ApplyClahe(resizedSub, 4.5);
-
-                    var pass3Detections = _yoloDetector.Detect(claheSub, 0.03f);
-                    foreach (var det in pass3Detections)
+                    using var gamma2xSub = ApplyGammaCorrectionAndUpscale(subRoi, 0.48f, 2);
+                    var gammaPass3Detections = _yoloDetector.Detect(gamma2xSub, 0.08f);
+                    foreach (var det in gammaPass3Detections)
                     {
                         var globalRect = new OpenCvSharp.Rect(
                             (int)(det.BoundingBox.X * 0.5f) + subRoiX,
@@ -642,18 +874,51 @@ namespace AlprSdk.Engine
                             (int)(det.BoundingBox.Height * 0.5f)
                         );
 
-                        allDetectedBoxes.Add(new PlateDetectionBox
+                        var pb = new PlateDetectionBox
                         {
                             BoundingBox = globalRect,
                             Confidence = det.Confidence,
                             ClassId = det.ClassId,
                             Label = det.Label
-                        });
+                        };
+                        allDetectedBoxes.Add(pb);
+                        gammaBoxes?.Add(pb);
+                    }
+
+                    if (allDetectedBoxes.Count == 0)
+                    {
+                        using var resizedSub = new Mat();
+                        Cv2.Resize(subRoi, resizedSub, new OpenCvSharp.Size(subRoiW * 2, subRoiH * 2), 0, 0, InterpolationFlags.Cubic);
+                        using var claheSub = ParseqRecognizer.ApplyClahe(resizedSub, 4.5);
+
+                        var pass3Detections = _yoloDetector.Detect(claheSub, 0.03f);
+                        foreach (var det in pass3Detections)
+                        {
+                            var globalRect = new OpenCvSharp.Rect(
+                                (int)(det.BoundingBox.X * 0.5f) + subRoiX,
+                                (int)(det.BoundingBox.Y * 0.5f) + subRoiY,
+                                (int)(det.BoundingBox.Width * 0.5f),
+                                (int)(det.BoundingBox.Height * 0.5f)
+                            );
+
+                            allDetectedBoxes.Add(new PlateDetectionBox
+                            {
+                                BoundingBox = globalRect,
+                                Confidence = det.Confidence,
+                                ClassId = det.ClassId,
+                                Label = det.Label
+                            });
+                        }
                     }
                 }
             }
         }
 
+        /// <summary>
+        /// Tính toán vùng ROI động tìm biển số dựa trên hình học phương tiện:
+        /// - Ô tô / Xe tải / Xe buýt: nửa dưới thân xe (X: 10%..90%, Y: 48%..94%) để loại bỏ chữ sơn bửng thùng xe và sàn bàn cân.
+        /// - Xe máy: mở rộng nhẹ hai bên và lấy từ 25%..103% chiều cao xe.
+        /// </summary>
         public static OpenCvSharp.Rect ComputeVehicleGuidedPlateRoi(VehicleDetectionBox vehicle, int imgWidth, int imgHeight)
         {
             if (vehicle == null || imgWidth <= 0 || imgHeight <= 0)
@@ -690,6 +955,10 @@ namespace AlprSdk.Engine
             return new OpenCvSharp.Rect(x1, y1, x2 - x1, y2 - y1);
         }
 
+        /// <summary>
+        /// Tính vùng lõi gầm/cản xe (X: 20%..80%, Y: 10%..85% của vehiclePlateRoi),
+        /// đảm bảo kích thước tối thiểu 160x120 px và kẹp an toàn trong biên ảnh gốc.
+        /// </summary>
         public static OpenCvSharp.Rect ComputeUndercarriageCoreRoi(OpenCvSharp.Rect vehiclePlateRoi, int imgWidth, int imgHeight)
         {
             if (vehiclePlateRoi.Width <= 0 || vehiclePlateRoi.Height <= 0 || imgWidth <= 0 || imgHeight <= 0)
@@ -721,6 +990,9 @@ namespace AlprSdk.Engine
             return new OpenCvSharp.Rect(cx, cy, cw, ch);
         }
 
+        /// <summary>
+        /// Tăng cường tương phản cục bộ bằng CLAHE trên kênh L của không gian màu LAB.
+        /// </summary>
         public static Mat ApplyLabClahe(Mat src, double clipLimit = 3.5, int tileGridSize = 8)
         {
             if (src == null || src.IsDisposed || src.Empty())
@@ -768,6 +1040,9 @@ namespace AlprSdk.Engine
             }
         }
 
+        /// <summary>
+        /// Lọc nhiễu lưới tản nhiệt và đèn cản: loại bỏ box quá dẹt ngang (> 5.2f) hoặc quá lớn so với bề rộng xe (> 45%).
+        /// </summary>
         public static bool IsVehicleNoiseBox(OpenCvSharp.Rect plateBox, OpenCvSharp.Rect vehicleBox)
         {
             if (plateBox.Width <= 0 || plateBox.Height <= 0)
@@ -781,6 +1056,422 @@ namespace AlprSdk.Engine
                 return true;
 
             return false;
+        }
+
+        /// <summary>
+        /// Xác định gợi ý loại xe từ kết quả VehicleDetector khi độ tin cậy >= 0.50f và box biển số nằm trong/giao mạnh với thân xe.
+        /// </summary>
+        public VehicleTypeHint ComputeVehicleTypeHint(VehicleDetectionBox? targetVehicle, OpenCvSharp.Rect plateBox)
+        {
+            if (!EnableVehicleGuidedRoi || targetVehicle == null || targetVehicle.Confidence < 0.50f)
+                return VehicleTypeHint.Unknown;
+
+            var veh = targetVehicle.BoundingBox;
+            if (veh.Width <= 0 || veh.Height <= 0 || plateBox.Width <= 0 || plateBox.Height <= 0)
+                return VehicleTypeHint.Unknown;
+
+            // Cho phép lề đáy mở rộng 5% theo chiều cao xe cho biển gắn cản sát gầm
+            int vehBottom = veh.Bottom + (int)Math.Round(veh.Height * 0.05);
+            int ix1 = Math.Max(veh.X, plateBox.X);
+            int iy1 = Math.Max(veh.Y, plateBox.Y);
+            int ix2 = Math.Min(veh.Right, plateBox.Right);
+            int iy2 = Math.Min(vehBottom, plateBox.Bottom);
+
+            int iw = Math.Max(0, ix2 - ix1);
+            int ih = Math.Max(0, iy2 - iy1);
+            float overlapRatio = (float)(iw * ih) / Math.Max(1, plateBox.Width * plateBox.Height);
+            if (overlapRatio < 0.35f)
+                return VehicleTypeHint.Unknown;
+
+            bool isMotorcycle = targetVehicle.ClassId == 3
+                || string.Equals(targetVehicle.Label, "Motorcycle", StringComparison.OrdinalIgnoreCase);
+            if (isMotorcycle)
+                return VehicleTypeHint.Motorcycle;
+
+            bool isCarOrTruck = targetVehicle.ClassId == 2
+                || targetVehicle.ClassId == 5
+                || targetVehicle.ClassId == 7
+                || string.Equals(targetVehicle.Label, "Car", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(targetVehicle.Label, "Bus", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(targetVehicle.Label, "Truck", StringComparison.OrdinalIgnoreCase);
+
+            return isCarOrTruck ? VehicleTypeHint.CarOrTruck : VehicleTypeHint.Unknown;
+        }
+
+        /// <summary>
+        /// Cắt gọn viền tối đồng nhất lệch biên dựa trên thống kê độ sáng tương đối (P75) và mật độ cạnh dọc/ngang (Sobel X/Y).
+        /// Bảo toàn vùng chữ bị bóng râm có cạnh ký tự, giới hạn cắt tối đa 35% (hoặc tới 48% một phía khi phía đối diện không cắt), chừa lề 2–4px.
+        /// </summary>
+        public static Mat TrimDarkShadowMargins(Mat crop)
+        {
+            if (crop == null || crop.IsDisposed || crop.Empty())
+                return crop?.Clone() ?? new Mat();
+
+            int w = crop.Cols;
+            int h = crop.Rows;
+            if (w < 32 || h < 18)
+                return crop.Clone();
+
+            using var gray = new Mat();
+            if (crop.Channels() == 1)
+                crop.CopyTo(gray);
+            else
+                Cv2.CvtColor(crop, gray, ColorConversionCodes.BGR2GRAY);
+
+            using var sobelX = new Mat();
+            using var sobelY = new Mat();
+            Cv2.Sobel(gray, sobelX, MatType.CV_16S, 1, 0, 3);
+            Cv2.Sobel(gray, sobelY, MatType.CV_16S, 0, 1, 3);
+            using var absX = new Mat();
+            using var absY = new Mat();
+            Cv2.ConvertScaleAbs(sobelX, absX);
+            Cv2.ConvertScaleAbs(sobelY, absY);
+            using var rowEdgeMat = new Mat();
+            Cv2.AddWeighted(absX, 0.50, absY, 0.50, 0.0, rowEdgeMat);
+
+            gray.GetArray(out byte[] gData);
+            absX.GetArray(out byte[] exData);
+            rowEdgeMat.GetArray(out byte[] eyData);
+
+            static void ComputeAxisProfiles(
+                byte[] grayBytes, byte[] edgeBytes, int imgW, int imgH,
+                bool isVerticalAxis, int spanStart, int spanEnd,
+                out double[] highProfile, out double[] edgeProfile)
+            {
+                int axisLen = isVerticalAxis ? imgH : imgW;
+                int crossLen = Math.Max(1, spanEnd - spanStart + 1);
+                highProfile = new double[axisLen];
+                edgeProfile = new double[axisLen];
+                byte[] buf = new byte[crossLen];
+                int qIdx = MathExtensions.Clamp((int)(crossLen * 0.75), 0, crossLen - 1);
+
+                for (int i = 0; i < axisLen; i++)
+                {
+                    long eSum = 0;
+                    for (int j = 0; j < crossLen; j++)
+                    {
+                        int c = spanStart + j;
+                        int idx = isVerticalAxis ? (i * imgW + c) : (c * imgW + i);
+                        buf[j] = grayBytes[idx];
+                        eSum += edgeBytes[idx];
+                    }
+                    Array.Sort(buf);
+                    highProfile[i] = buf[qIdx];
+                    edgeProfile[i] = (double)eSum / crossLen;
+                }
+            }
+
+            static (int trimStart, int trimEnd) ComputeTrimRange(
+                double[] highProf, double[] edgeProf,
+                double coreHigh, double coreEdge,
+                int length, double maxSingleCapRatio, double maxSymCapRatio)
+            {
+                int coreLen = MathExtensions.Clamp((int)Math.Round(length * 0.35), 8, length);
+                double bestEnergy = -1;
+                int bestStart = 0;
+                for (int s = 0; s <= length - coreLen; s++)
+                {
+                    double sum = 0;
+                    for (int k = s; k < s + coreLen; k++)
+                        sum += highProf[k] + edgeProf[k] * 1.4;
+                    if (sum > bestEnergy)
+                    {
+                        bestEnergy = sum;
+                        bestStart = s;
+                    }
+                }
+                int bestEnd = bestStart + coreLen - 1;
+
+                double activeHigh = Math.Max(44.0, Math.Min(coreHigh * 0.72, Math.Max(92.0, coreHigh * 0.52)));
+                double shadowTextHigh = MathExtensions.Clamp(coreHigh * 0.56, 38.0, 78.0);
+                double activeEdge = Math.Max(18.0, coreEdge * 0.45);
+
+                // Bảo toàn vùng chữ bị bóng râm chéo hoặc bẩn mép nếu vẫn còn mật độ cạnh ký tự và nền tối thiểu
+                bool IsActive(double valHigh, double valEdge)
+                    => valHigh >= activeHigh || (valEdge >= activeEdge && valHigh >= shadowTextHigh);
+
+                int ExpandFromCore(int startIdx, int step, int limitIdx)
+                {
+                    int cur = startIdx;
+                    while (cur != limitIdx)
+                    {
+                        int next = cur + step;
+                        if (IsActive(highProf[next], edgeProf[next]))
+                        {
+                            cur = next;
+                            continue;
+                        }
+
+                        bool activeAhead = false;
+                        for (int look = 2; look <= 3; look++)
+                        {
+                            int probe = cur + step * look;
+                            if (step < 0 ? probe < limitIdx : probe > limitIdx) break;
+                            if (IsActive(highProf[probe], edgeProf[probe]))
+                            {
+                                activeAhead = true;
+                                break;
+                            }
+                        }
+                        if (activeAhead) cur = next;
+                        else break;
+                    }
+                    return cur;
+                }
+
+                int leftEdge = ExpandFromCore(bestStart, -1, 0);
+                int rightEdge = ExpandFromCore(bestEnd, 1, length - 1);
+
+                int rawLeft = leftEdge;
+                int rawRight = (length - 1) - rightEdge;
+                int sigThresh = Math.Max(4, (int)Math.Floor(length * 0.06));
+                int maxCap = (rawLeft > sigThresh && rawRight > sigThresh)
+                    ? (int)Math.Floor(length * maxSymCapRatio)
+                    : (int)Math.Floor(length * maxSingleCapRatio);
+
+                return (Math.Min(rawLeft, maxCap), Math.Min(rawRight, maxCap));
+            }
+
+            ComputeAxisProfiles(gData, exData, w, h, false, 0, h - 1, out double[] colHigh, out double[] colEdge);
+            double coreColHigh = Percentile(colHigh, 0.85);
+            double coreColEdge = Percentile(colEdge, 0.85);
+            if (coreColHigh < 48.0)
+                return crop.Clone();
+
+            var (leftDark, rightDark) = ComputeTrimRange(colHigh, colEdge, coreColHigh, coreColEdge, w, 0.48, 0.35);
+
+            int safePad = MathExtensions.Clamp(Math.Min(w, h) / 16, 2, 4);
+            int trimL = leftDark > safePad + 2 ? leftDark - safePad : 0;
+            int trimR = rightDark > safePad + 2 ? rightDark - safePad : 0;
+            int xStart = trimL;
+            int xEnd = w - 1 - trimR;
+
+            ComputeAxisProfiles(gData, eyData, w, h, true, xStart, xEnd, out double[] rowHigh, out double[] rowEdge);
+            double coreRowHigh = Percentile(rowHigh, 0.85);
+            double coreRowEdge = Percentile(rowEdge, 0.85);
+            int topDark = 0, botDark = 0;
+            if (coreRowHigh >= 48.0)
+            {
+                (topDark, botDark) = ComputeTrimRange(rowHigh, rowEdge, coreRowHigh, coreRowEdge, h, 0.35, 0.30);
+            }
+
+            int trimT = topDark > safePad + 2 ? topDark - safePad : 0;
+            int trimB = botDark > safePad + 2 ? botDark - safePad : 0;
+
+            if (trimL == 0 && trimR == 0 && trimT == 0 && trimB == 0)
+                return crop.Clone();
+
+            int newX = trimL;
+            int newY = trimT;
+            int newW = w - trimL - trimR;
+            int newH = h - trimT - trimB;
+
+            if (newW < 24 || newH < 14)
+                return crop.Clone();
+
+            float newRatio = (float)newW / newH;
+            if (newRatio < 0.85f || newRatio > 5.8f)
+                return crop.Clone();
+
+            using var cropped = new Mat(crop, new OpenCvSharp.Rect(newX, newY, newW, newH));
+            return cropped.Clone();
+        }
+
+        private static bool IsFlatOrEmptyRegion(Mat roiMat)
+        {
+            if (roiMat == null || roiMat.IsDisposed || roiMat.Empty())
+                return true;
+
+            using var gray = new Mat();
+            if (roiMat.Channels() == 1)
+                roiMat.CopyTo(gray);
+            else
+                Cv2.CvtColor(roiMat, gray, ColorConversionCodes.BGR2GRAY);
+
+            Cv2.MeanStdDev(gray, out _, out Scalar stddev);
+            return stddev.Val0 < 10.0;
+        }
+
+        private static double Percentile(double[] values, double q)
+        {
+            if (values.Length == 0) return 0;
+            var copy = (double[])values.Clone();
+            Array.Sort(copy);
+            int idx = MathExtensions.Clamp((int)Math.Round((copy.Length - 1) * q), 0, copy.Length - 1);
+            return copy[idx];
+        }
+
+        private readonly struct CropVisualSignals
+        {
+            public readonly byte P10;
+            public readonly byte P50;
+            public readonly byte P90;
+            public readonly int Contrast;
+            public readonly double EdgeDensity;
+            public readonly double YellowRatio;
+            public readonly double WhiteRatio;
+
+            public CropVisualSignals(byte p10, byte p50, byte p90, int contrast, double edgeDensity, double yellowRatio, double whiteRatio)
+            {
+                P10 = p10;
+                P50 = p50;
+                P90 = p90;
+                Contrast = contrast;
+                EdgeDensity = edgeDensity;
+                YellowRatio = yellowRatio;
+                WhiteRatio = whiteRatio;
+            }
+        }
+
+        private static CropVisualSignals ComputeCropVisualSignals(Mat crop)
+        {
+            if (crop == null || crop.IsDisposed || crop.Empty())
+                return default;
+
+            int w = crop.Cols;
+            int h = crop.Rows;
+            int total = Math.Max(1, w * h);
+
+            using var gray = new Mat();
+            if (crop.Channels() == 1)
+                crop.CopyTo(gray);
+            else
+                Cv2.CvtColor(crop, gray, ColorConversionCodes.BGR2GRAY);
+
+            gray.GetArray(out byte[] pix);
+            Array.Sort(pix);
+            byte p05 = pix[MathExtensions.Clamp((int)(pix.Length * 0.05), 0, pix.Length - 1)];
+            byte p10 = pix[MathExtensions.Clamp((int)(pix.Length * 0.10), 0, pix.Length - 1)];
+            byte p50 = pix[MathExtensions.Clamp((int)(pix.Length * 0.50), 0, pix.Length - 1)];
+            byte p90 = pix[MathExtensions.Clamp((int)(pix.Length * 0.90), 0, pix.Length - 1)];
+            byte p95 = pix[MathExtensions.Clamp((int)(pix.Length * 0.95), 0, pix.Length - 1)];
+
+            using var sobelX = new Mat();
+            Cv2.Sobel(gray, sobelX, MatType.CV_16S, 1, 0, 3);
+            using var absSobel = new Mat();
+            Cv2.ConvertScaleAbs(sobelX, absSobel);
+            using var edgeMask = new Mat();
+            Cv2.Threshold(absSobel, edgeMask, 40, 255, ThresholdTypes.Binary);
+            double edgeDensity = (double)Cv2.CountNonZero(edgeMask) / total;
+
+            double yellowRatio = 0;
+            double whiteRatio = 0;
+            if (crop.Channels() >= 3)
+            {
+                using var hsv = new Mat();
+                Cv2.CvtColor(crop, hsv, ColorConversionCodes.BGR2HSV);
+                using var yellowMask = new Mat();
+                Cv2.InRange(hsv, new Scalar(12, 45, 35), new Scalar(38, 255, 255), yellowMask);
+                using var whiteMask = new Mat();
+                Cv2.InRange(hsv, new Scalar(0, 0, 120), new Scalar(180, 65, 255), whiteMask);
+                yellowRatio = (double)Cv2.CountNonZero(yellowMask) / total;
+                whiteRatio = (double)Cv2.CountNonZero(whiteMask) / total;
+            }
+
+            return new CropVisualSignals(p10, p50, p90, p95 - p05, edgeDensity, yellowRatio, whiteRatio);
+        }
+
+        /// <summary>
+        /// Bộ lọc đa tín hiệu phát hiện vùng nhiễu phi biển số (tấm chắn bùn cao su, khe gầm tối không có tương phản/phản quang biển):
+        /// Không dùng ngưỡng độ sáng trung bình đơn lẻ để bảo toàn biển vàng/trắng thật nằm dưới gầm xe tải.
+        /// </summary>
+        public static bool IsLowQualityMudguardOrNoiseRegion(
+            Mat crop,
+            float yoloConf,
+            float rawOcrConf,
+            List<string> rawLines,
+            string cleanPlate)
+        {
+            if (crop == null || crop.IsDisposed || crop.Empty())
+                return true;
+
+            if (rawOcrConf < 0.50f)
+                return true;
+
+            var signals = ComputeCropVisualSignals(crop);
+            bool hasPlateVisualSignature = (signals.Contrast >= 60 && signals.P90 >= 72)
+                || signals.YellowRatio >= 0.04
+                || signals.WhiteRatio >= 0.015;
+
+            int editDist = ComputeAlphaNumEditDistance(string.Join("", rawLines ?? new List<string>()), cleanPlate);
+
+            // Vùng tối đồng nhất không có pixel vàng/trắng phản quang và tương phản rất thấp -> điển hình tấm chắn bùn cao su
+            if (!hasPlateVisualSignature && (rawOcrConf < 0.88f || signals.EdgeDensity < 0.14 || editDist >= 3))
+                return true;
+
+            // Chặn kết quả sinh biển giả nhờ ép sửa quá nhiều ký tự từ chuỗi raw mờ
+            if (rawOcrConf < 0.72f && editDist >= 4)
+                return true;
+
+            return false;
+        }
+
+        private static bool ContainsSignboardBlacklist(List<string>? lines)
+        {
+            if (lines == null || lines.Count == 0)
+                return false;
+
+            return lines.Any(l => PlatePostProcessor.SignboardBlacklist.Any(w => l.ToUpperInvariant().Contains(w)));
+        }
+
+        private static int ComputeAlphaNumEditDistance(string a, string b)
+        {
+            string s1 = Regex.Replace((a ?? string.Empty).ToUpperInvariant(), @"[^A-Z0-9Đ]", "");
+            string s2 = Regex.Replace((b ?? string.Empty).ToUpperInvariant(), @"[^A-Z0-9Đ]", "");
+            if (s1.Length == 0) return s2.Length;
+            if (s2.Length == 0) return s1.Length;
+
+            int[] prev = new int[s2.Length + 1];
+            int[] curr = new int[s2.Length + 1];
+            for (int j = 0; j <= s2.Length; j++) prev[j] = j;
+
+            for (int i = 1; i <= s1.Length; i++)
+            {
+                curr[0] = i;
+                for (int j = 1; j <= s2.Length; j++)
+                {
+                    int cost = s1[i - 1] == s2[j - 1] ? 0 : 1;
+                    curr[j] = Math.Min(Math.Min(curr[j - 1] + 1, prev[j] + 1), prev[j - 1] + cost);
+                }
+                Array.Copy(curr, prev, s2.Length + 1);
+            }
+            return prev[s2.Length];
+        }
+
+        private static byte[] BuildGammaLutBytes(double gamma)
+        {
+            byte[] lutBytes = new byte[256];
+            for (int i = 0; i < 256; i++)
+            {
+                lutBytes[i] = (byte)MathExtensions.Clamp(Math.Round(Math.Pow(i / 255.0, gamma) * 255.0), 0, 255);
+            }
+            return lutBytes;
+        }
+
+        /// <summary>
+        /// Hiệu chỉnh Gamma chuẩn LUT (out = (in/255)^gamma * 255) kết hợp phóng đại nội suy Cubic.
+        /// Sử dụng bảng LUT Gamma 0.48 đã cache tĩnh để tránh cấp phát lặp trên CPU.
+        /// </summary>
+        public static Mat ApplyGammaCorrectionAndUpscale(Mat src, float gamma = 0.48f, int upscaleFactor = 2)
+        {
+            if (src == null || src.IsDisposed || src.Empty())
+                return src?.Clone() ?? new Mat();
+
+            byte[] lutBytes = Math.Abs(gamma - 0.48f) < 0.001f ? Gamma048LutBytes : BuildGammaLutBytes(gamma);
+
+            using var lutMat = new Mat(1, 256, MatType.CV_8UC1);
+            System.Runtime.InteropServices.Marshal.Copy(lutBytes, 0, lutMat.Data, 256);
+
+            var gammaMat = new Mat();
+            Cv2.LUT(src, lutMat, gammaMat);
+
+            if (upscaleFactor <= 1)
+                return gammaMat;
+
+            var upscaled = new Mat();
+            Cv2.Resize(gammaMat, upscaled, new OpenCvSharp.Size(gammaMat.Cols * upscaleFactor, gammaMat.Rows * upscaleFactor), 0, 0, InterpolationFlags.Cubic);
+            gammaMat.Dispose();
+            return upscaled;
         }
 
         private static Mat ApplyGamma(Mat src, float gamma = 1.3f)

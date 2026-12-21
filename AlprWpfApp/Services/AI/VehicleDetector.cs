@@ -40,7 +40,7 @@ namespace AlprWpfApp.Services.AI
                     {
                         GraphOptimizationLevel = GraphOptimizationLevel.ORT_ENABLE_ALL,
                         ExecutionMode = ExecutionMode.ORT_SEQUENTIAL,
-                        IntraOpNumThreads = Environment.ProcessorCount,
+                        IntraOpNumThreads = Math.Min(4, Environment.ProcessorCount),
                         InterOpNumThreads = 1
                     };
 
@@ -179,6 +179,104 @@ namespace AlprWpfApp.Services.AI
             var outputTensor = (DenseTensor<float>)results.First().Value;
 
             return Postprocess(outputTensor, scale, padLeft, padTop, origW, origH, conf, nms);
+        }
+
+        /// <summary>
+        /// Phát hiện phương tiện trong 1 lần suy luận ONNX duy nhất cho cả ngưỡng chính (0.35f) và dự phòng (0.25f).
+        /// Các ứng viên trong dải [fallbackConf..primaryConf) chỉ được giữ nếu vượt qua rào chắn hình học &amp; kết cấu chống nhận nhầm bàn cân trống.
+        /// </summary>
+        public List<VehicleDetectionBox> DetectWithFallback(
+            Mat image,
+            Rect2f scaleRoi,
+            float primaryConf = 0.35f,
+            float fallbackConf = 0.25f,
+            float nmsThreshold = 0.45f)
+        {
+            if (_session == null || image == null || image.IsDisposed || image.Empty())
+                return new List<VehicleDetectionBox>();
+
+            var allCandidates = Detect(image, Math.Min(primaryConf, fallbackConf), nmsThreshold);
+            if (allCandidates.Count == 0)
+                return allCandidates;
+
+            var primaryInRoi = allCandidates.Where(v => v.Confidence >= primaryConf).ToList();
+            if (SelectTargetVehicle(primaryInRoi, scaleRoi, image.Cols, image.Rows) != null)
+                return primaryInRoi;
+
+            int imgW = image.Cols;
+            int imgH = image.Rows;
+            int roiX = Math.Clamp((int)Math.Round(imgW * scaleRoi.X), 0, Math.Max(0, imgW - 1));
+            int roiY = Math.Clamp((int)Math.Round(imgH * scaleRoi.Y), 0, Math.Max(0, imgH - 1));
+            int roiW = Math.Clamp((int)Math.Round(imgW * scaleRoi.Width), 1, Math.Max(1, imgW - roiX));
+            int roiH = Math.Clamp((int)Math.Round(imgH * scaleRoi.Height), 1, Math.Max(1, imgH - roiY));
+            var roiRect = new OpenCvSharp.Rect(roiX, roiY, roiW, roiH);
+
+            var guarded = new List<VehicleDetectionBox>();
+            foreach (var veh in allCandidates)
+            {
+                if (veh.Confidence >= primaryConf || IsPlausibleFallbackVehicle(veh, roiRect, image))
+                {
+                    guarded.Add(veh);
+                }
+            }
+            return guarded;
+        }
+
+        /// <summary>
+        /// Rào chắn chống nhận diện nhầm Truck/Car giả ở ngưỡng thấp [0.25f..0.35f) trên bàn cân trống hoặc nền phẳng.
+        /// </summary>
+        public static bool IsPlausibleFallbackVehicle(VehicleDetectionBox veh, OpenCvSharp.Rect roiRect, Mat image)
+        {
+            if (veh == null || image == null || image.IsDisposed || image.Empty())
+                return false;
+
+            var box = veh.BoundingBox;
+            int imgW = image.Cols;
+            int imgH = image.Rows;
+            if (box.Width <= 0 || box.Height <= 0 || imgW <= 0 || imgH <= 0)
+                return false;
+
+            // 1. Kích thước và tỷ lệ khung hình hợp lý (loại bỏ vệt nhỏ hoặc hộp phủ kín >98% khung hình bất thường)
+            if (box.Width < imgW * 0.14 || box.Height < imgH * 0.14)
+                return false;
+
+            double frameAreaRatio = (double)(box.Width * (long)box.Height) / Math.Max(1L, (long)imgW * imgH);
+            if (frameAreaRatio > 0.96 || (box.Width >= imgW * 0.98 && box.Height >= imgH * 0.98))
+                return false;
+
+            float ar = (float)box.Width / box.Height;
+            if (ar < 0.40f || ar > 3.20f)
+                return false;
+
+            // 2. Giao cắt rõ ràng với vùng cân ScaleRoi
+            int ix1 = Math.Max(roiRect.X, box.X);
+            int iy1 = Math.Max(roiRect.Y, box.Y);
+            int ix2 = Math.Min(roiRect.Right, box.Right);
+            int iy2 = Math.Min(roiRect.Bottom, box.Bottom);
+            long interArea = Math.Max(0, ix2 - ix1) * (long)Math.Max(0, iy2 - iy1);
+            if (interArea <= 0)
+                return false;
+
+            double boxOverlap = (double)interArea / Math.Max(1L, box.Width * (long)box.Height);
+            double roiOverlap = (double)interArea / Math.Max(1L, roiRect.Width * (long)roiRect.Height);
+            if (boxOverlap < 0.25 || roiOverlap < 0.10)
+                return false;
+
+            // 3. Kiểm tra độ phức tạp kết cấu/cạnh tối thiểu để loại bỏ mảng bê tông/nền xám phẳng
+            var safeRect = new OpenCvSharp.Rect(
+                Math.Clamp(box.X, 0, Math.Max(0, imgW - 1)),
+                Math.Clamp(box.Y, 0, Math.Max(0, imgH - 1)),
+                Math.Clamp(box.Width, 1, Math.Max(1, imgW - Math.Clamp(box.X, 0, Math.Max(0, imgW - 1)))),
+                Math.Clamp(box.Height, 1, Math.Max(1, imgH - Math.Clamp(box.Y, 0, Math.Max(0, imgH - 1)))));
+            using var sub = new Mat(image, safeRect);
+            using var gray = new Mat();
+            if (sub.Channels() == 1)
+                sub.CopyTo(gray);
+            else
+                Cv2.CvtColor(sub, gray, ColorConversionCodes.BGR2GRAY);
+
+            Cv2.MeanStdDev(gray, out _, out Scalar stddev);
+            return stddev.Val0 >= 14.0;
         }
 
         public static List<VehicleDetectionBox> Postprocess(

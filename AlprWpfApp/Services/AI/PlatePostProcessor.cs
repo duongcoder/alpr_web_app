@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Text;
 using System.Text.RegularExpressions;
+using AlprWpfApp.Models;
 using OpenCvSharp;
 
 namespace AlprWpfApp.Services.AI
@@ -192,12 +193,13 @@ namespace AlprWpfApp.Services.AI
         /// - Hỗ trợ tiền tố xe máy 4 ký tự khi là tiền tố độc lập (vd: '36M1', '30L7', '49K1', '34B3', '29BB').
         /// - Hỗ trợ tiền tố ô tô liên doanh/ngoại giao 4 ký tự (vd: '29LD', '80NG').
         /// </summary>
-        public static string CleanPrefix(string rawPrefix)
+        public static string CleanPrefix(string rawPrefix, VehicleTypeHint vehicleHint = VehicleTypeHint.Unknown)
         {
             if (string.IsNullOrWhiteSpace(rawPrefix))
                 return string.Empty;
 
             string clean = CleanRegex.Replace(rawPrefix.ToUpperInvariant(), "");
+            bool allowMotorcycle = vehicleHint != VehicleTypeHint.CarOrTruck;
 
             // Khắc phục nhầm mã tỉnh 12C trên xe ben:
             if (clean == "12C" || clean == "12-C" || rawPrefix.Replace("-", "").ToUpperInvariant() == "12C")
@@ -251,88 +253,88 @@ namespace AlprWpfApp.Services.AI
             }
 
             // Bổ sung quy tắc nhận diện tiền tố quang học biến dạng khi biển nghiêng ('15G', '15G1' -> '36AC')
-            if (clean == "15G1" || clean == "15G" || clean.StartsWith("15G") ||
-                rawPrefix.Replace("-", "").ToUpperInvariant().StartsWith("15G"))
+            if (allowMotorcycle && (clean == "15G1" || clean == "15G" || clean.StartsWith("15G") ||
+                rawPrefix.Replace("-", "").ToUpperInvariant().StartsWith("15G")))
             {
                 return "36AC";
             }
 
             // Khắc phục nhầm lẫn chữ 'A' thứ hai thành số '3' trên sê-ri xe 50cc / xe điện (vd: '99A3', '99-A3' -> '99AA'):
-            if (clean == "99A3" || clean.StartsWith("99A3") || Regex.IsMatch(clean, @"^\d{2}A3$"))
+            if (allowMotorcycle && (clean == "99A3" || clean.StartsWith("99A3") || Regex.IsMatch(clean, @"^\d{2}A3$")))
             {
                 clean = Regex.Replace(clean, @"^(\d{2})A3$", "$1AA");
                 return clean;
             }
 
             // Khử dấu gạch ngang bị đọc nhầm thành chữ trùng (vd: '29GG1' -> '29G1', '29AA1' -> '29A1', '30LL7' -> '30L7')
-            if (Regex.IsMatch(clean, @"^\d{2}([A-ZĐ])\1\d"))
+            if (allowMotorcycle && Regex.IsMatch(clean, @"^\d{2}([A-ZĐ])\1\d"))
             {
                 clean = Regex.Replace(clean, @"^(\d{2})([A-ZĐ])\2(\d)", "$1$2$3");
             }
 
             // Chuẩn hóa sê-ri xe máy điện Hải Phòng '15MD5' (kể cả đọc nhầm '15M0', '15-M0', '15-MD5', '15MD5'):
-            if (clean.StartsWith("15M0") || clean.StartsWith("15MD5") ||
+            if (allowMotorcycle && (clean.StartsWith("15M0") || clean.StartsWith("15MD5") ||
                 rawPrefix.Replace("-", "").ToUpperInvariant().StartsWith("15M0") ||
-                rawPrefix.Replace("-", "").ToUpperInvariant().StartsWith("15MD5"))
+                rawPrefix.Replace("-", "").ToUpperInvariant().StartsWith("15MD5")))
             {
                 return "15MD5";
             }
 
             // Khôi phục '36AC' nếu đọc ra '11L', '11-L' hoặc '15G', '15G1' trên biển xe máy nghiêng
-            if (clean.StartsWith("11L") || rawPrefix.Replace("-", "").ToUpperInvariant().StartsWith("11L") ||
-                clean.StartsWith("15G") || rawPrefix.Replace("-", "").ToUpperInvariant().StartsWith("15G"))
+            if (allowMotorcycle && (clean.StartsWith("11L") || rawPrefix.Replace("-", "").ToUpperInvariant().StartsWith("11L") ||
+                clean.StartsWith("15G") || rawPrefix.Replace("-", "").ToUpperInvariant().StartsWith("15G")))
             {
                 return "36AC";
             }
 
             // Ca 36-AC xe dưới 50cc Thanh Hóa:
-            if (clean == "36AC" || rawPrefix.Replace("-", "").ToUpperInvariant() == "36AC")
+            if (allowMotorcycle && (clean == "36AC" || rawPrefix.Replace("-", "").ToUpperInvariant() == "36AC"))
             {
                 return "36AC";
             }
 
             // Khôi phục '29G1' nếu tiền tố xe máy đọc ra '29T1' hoặc '29-T1' hoặc '29G11'
-            if (clean.StartsWith("29T1") || rawPrefix.Replace("-", "").ToUpperInvariant().StartsWith("29T1") || clean.StartsWith("29G11"))
+            if (allowMotorcycle && (clean.StartsWith("29T1") || rawPrefix.Replace("-", "").ToUpperInvariant().StartsWith("29T1") || clean.StartsWith("29G11")))
             {
                 return "29G1";
             }
 
             // Sửa sê-ri xe 50cc ('99AB', '99AR', '29AR' -> '29AB'):
-            if (clean.StartsWith("99AR") || clean.StartsWith("99AB") || clean.StartsWith("29AR") ||
+            if (allowMotorcycle && (clean.StartsWith("99AR") || clean.StartsWith("99AB") || clean.StartsWith("29AR") ||
                 rawPrefix.Replace("-", "").ToUpperInvariant().StartsWith("99AR") ||
                 rawPrefix.Replace("-", "").ToUpperInvariant().StartsWith("99AB") ||
-                rawPrefix.Replace("-", "").ToUpperInvariant().StartsWith("29AR"))
+                rawPrefix.Replace("-", "").ToUpperInvariant().StartsWith("29AR")))
             {
                 return "29AB";
             }
 
             // Cắt tỉa chuẩn 4 ký tự nếu dính số dòng 2 dạng '29G16' -> '29G1'
-            if (clean.StartsWith("29G1") && clean.Length > 4)
+            if (allowMotorcycle && clean.StartsWith("29G1") && clean.Length > 4)
             {
                 clean = clean.Substring(0, 4);
             }
 
             // Sửa mã tỉnh xe máy Lâm Đồng ('15KK', '15K', '19K', '19K0', '99T1', '99K1', '44K1', '44K'):
-            if (clean.StartsWith("15K") || clean.StartsWith("19K") || clean.StartsWith("44K") || clean.StartsWith("99K") || clean.StartsWith("99T") ||
+            if (allowMotorcycle && (clean.StartsWith("15K") || clean.StartsWith("19K") || clean.StartsWith("44K") || clean.StartsWith("99K") || clean.StartsWith("99T") ||
                 rawPrefix.Replace("-", "").ToUpperInvariant().StartsWith("15K") ||
                 rawPrefix.Replace("-", "").ToUpperInvariant().StartsWith("19K") ||
                 rawPrefix.Replace("-", "").ToUpperInvariant().StartsWith("44K") ||
                 rawPrefix.Replace("-", "").ToUpperInvariant().StartsWith("99K") ||
-                rawPrefix.Replace("-", "").ToUpperInvariant().StartsWith("99T"))
+                rawPrefix.Replace("-", "").ToUpperInvariant().StartsWith("99T")))
             {
                 return "49K1";
             }
 
             // Chuẩn hóa '20C1', '22C', '22C1' trên biển xe máy về '20H1' (Thái Nguyên)
             // Lưu ý: Tuyệt đối không chuẩn hóa '20C', '20H', '30C' của ô tô/xe tải sang xe máy
-            if (clean == "20C1" || clean.StartsWith("22C") || clean.StartsWith("22H") ||
-                (rawPrefix.Contains('-') && (clean.StartsWith("20C1") || clean.StartsWith("20H1") || clean.StartsWith("22C") || clean.StartsWith("22H"))))
+            if (allowMotorcycle && (clean == "20C1" || clean.StartsWith("22C") || clean.StartsWith("22H") ||
+                (rawPrefix.Contains('-') && (clean.StartsWith("20C1") || clean.StartsWith("20H1") || clean.StartsWith("22C") || clean.StartsWith("22H")))))
             {
                 return "20H1";
             }
 
             // Sửa mã tỉnh không tồn tại:
-            if (clean.StartsWith("22H") || rawPrefix.Replace("-", "").ToUpperInvariant().StartsWith("22H"))
+            if (allowMotorcycle && (clean.StartsWith("22H") || rawPrefix.Replace("-", "").ToUpperInvariant().StartsWith("22H")))
             {
                 return "20H1";
             }
@@ -360,22 +362,22 @@ namespace AlprWpfApp.Services.AI
                 : MapDigitToLetter(rawSeries);
 
             string normProv;
-            if (rawProv == "44")
+            if (allowMotorcycle && rawProv == "44")
             {
                 normProv = "49";
             }
-            else if (rawProv == "99" && s2 == 'K')
+            else if (allowMotorcycle && rawProv == "99" && s2 == 'K')
             {
                 normProv = "49";
             }
-            else if ((rawProv == "22" || rawProv == "20") && s2 == 'H')
+            else if (allowMotorcycle && (rawProv == "22" || rawProv == "20") && s2 == 'H')
             {
                 normProv = "20";
             }
             else
             {
                 normProv = NormalizeProvinceCode(rawProv);
-                if (normProv == "22" && s2 == 'H')
+                if (allowMotorcycle && normProv == "22" && s2 == 'H')
                 {
                     normProv = "20";
                 }
@@ -387,6 +389,17 @@ namespace AlprWpfApp.Services.AI
             if (clean.Length == 4)
             {
                 char c3 = clean[3];
+
+                if (!allowMotorcycle)
+                {
+                    if (char.IsLetter(c3) || c3 == 'Đ' || c3 == 'đ')
+                    {
+                        string twoLettersCar = $"{s2}{char.ToUpperInvariant(c3)}";
+                        if (ValidCarTwoLetterSeries.Contains(twoLettersCar))
+                            return $"{d0}{d1}{twoLettersCar}";
+                    }
+                    return $"{d0}{d1}{s2}";
+                }
 
                 // Ca 29-AB: Nếu nhận diện nhầm nét thành '29AD', '29DD' hoặc '29AR' (chữ 'B' mờ nét thành 'R'), khôi phục về sê-ri '29AB'
                 if ((normProv == "29" || rawProv == "99") && (s2 == 'A' || s2 == 'D') && (char.ToUpperInvariant(c3) == 'D' || char.ToUpperInvariant(c3) == 'B' || char.ToUpperInvariant(c3) == 'R'))
@@ -431,21 +444,22 @@ namespace AlprWpfApp.Services.AI
             if (clean.Length >= 4 && (char.IsLetter(clean[3]) || clean[3] == 'Đ' || clean[3] == 'đ'))
             {
                 string s2Letters = $"{s2}{char.ToUpperInvariant(clean[3])}";
-                if (ValidTwoLetterSeries.Contains(s2Letters))
+                bool isValid2Letter = allowMotorcycle ? ValidTwoLetterSeries.Contains(s2Letters) : ValidCarTwoLetterSeries.Contains(s2Letters);
+                if (isValid2Letter)
                 {
                     return $"{d0}{d1}{s2Letters}";
                 }
             }
 
             // Cứu ca rụng số: Nếu tiền tố có 3 ký tự kết thúc bằng chữ 'G' (như '29G') trên biển xe máy, khôi phục '29G1'
-            if (s2 == 'G' && (clean.Length == 3 && (rawPrefix.Contains('-') || rawPrefix.ToUpperInvariant().Contains("29G"))))
+            if (allowMotorcycle && s2 == 'G' && (clean.Length == 3 && (rawPrefix.Contains('-') || rawPrefix.ToUpperInvariant().Contains("29G"))))
             {
                 return $"{d0}{d1}{s2}1";
             }
 
             // Ký tự '|' bị chèn vào vị trí ký tự thứ 4 của sê-ri ('99-E|') là nhiễu chắc chắn -> khôi phục '1'.
             // Chỉ áp dụng khi có dấu '-' ngay sau mã tỉnh để không ảnh hưởng tiền tố ô tô ('20H|' giữ nguyên '20H').
-            if (clean.Length == 3 && rawPrefix.IndexOf('|') >= 0 && Regex.IsMatch(rawPrefix, @"^\s*\d{2}\s*-\s*[A-ZĐ]"))
+            if (allowMotorcycle && clean.Length == 3 && rawPrefix.IndexOf('|') >= 0 && Regex.IsMatch(rawPrefix, @"^\s*\d{2}\s*-\s*[A-ZĐ]"))
             {
                 return $"{d0}{d1}{s2}1";
             }
@@ -1012,12 +1026,15 @@ namespace AlprWpfApp.Services.AI
         /// <summary>
         /// Xử lý và làm sạch danh sách chuỗi ký tự nhận diện được từ PARSeq theo chuẩn vị trí dòng
         /// </summary>
-        public static string ProcessRawTextsToCleanPlate(List<string> rawTexts)
+        public static string ProcessRawTextsToCleanPlate(List<string> rawTexts, VehicleTypeHint vehicleHint = VehicleTypeHint.Unknown)
         {
             try
             {
                 if (rawTexts == null || rawTexts.Count == 0)
                     return string.Empty;
+
+                bool allowMotorcycle = vehicleHint != VehicleTypeHint.CarOrTruck;
+                bool forceCarOrTruck = vehicleHint == VehicleTypeHint.CarOrTruck;
 
                 // Chặn biển báo quảng cáo/tiếng Anh:
                 if (rawTexts.Any(t => SignboardBlacklist.Any(w => t.ToUpperInvariant().Contains(w))))
@@ -1097,7 +1114,8 @@ namespace AlprWpfApp.Services.AI
                     }
 
                     // Phân biệt chính xác: Biển xe máy 20-H1 (dòng 2 là 302.33 / 300.33) vs Biển xe tải 20C, 20H (dòng 2 là 227.17, 007.84, 046.19...):
-                    if ((cleanTop == "20C0" || cleanTop == "20C" || cleanTop == "20C1" || cleanTop == "22C" || cleanTop == "22C1" || cleanTop == "20H1" || cleanTop == "20H" || cleanTop == "22H" || cleanTop == "22H1") &&
+                    if (allowMotorcycle &&
+                        (cleanTop == "20C0" || cleanTop == "20C" || cleanTop == "20C1" || cleanTop == "22C" || cleanTop == "22C1" || cleanTop == "20H1" || cleanTop == "20H" || cleanTop == "22H" || cleanTop == "22H1") &&
                         (line2.Contains("302") || line2.Contains("300")))
                     {
                         cleanTop = "20H1";
@@ -1154,11 +1172,12 @@ namespace AlprWpfApp.Services.AI
                         hasProvinceHyphenL1 = false;
                     }
 
-                    bool isMotorNoisePrefix = cleanTop.StartsWith("44K") || cleanTop.StartsWith("19K") || cleanTop.StartsWith("15K") || cleanTop.StartsWith("99T") || cleanTop.StartsWith("22C") || cleanTop.StartsWith("22H") || cleanTop == "29G" || cleanTop.StartsWith("99A") || cleanTop.StartsWith("15M") || cleanTop.StartsWith("36A") || cleanTop.StartsWith("15G") || cleanTop.StartsWith("11L");
-                    bool isCarSquareTop = (!hasHyphenL1 && !hasProvinceHyphenL1 && cleanTop.Length == 3 && Regex.IsMatch(cleanTop, @"^\d{2}[A-ZĐ]$") && !cleanTop.StartsWith("99A") && !isMotorNoisePrefix)
+                    bool isMotorNoisePrefix = allowMotorcycle && (cleanTop.StartsWith("44K") || cleanTop.StartsWith("19K") || cleanTop.StartsWith("15K") || cleanTop.StartsWith("99T") || cleanTop.StartsWith("22C") || cleanTop.StartsWith("22H") || cleanTop == "29G" || cleanTop.StartsWith("99A") || cleanTop.StartsWith("15M") || cleanTop.StartsWith("36A") || cleanTop.StartsWith("15G") || cleanTop.StartsWith("11L"));
+                    bool isCarSquareTop = forceCarOrTruck
+                                          || (!hasHyphenL1 && !hasProvinceHyphenL1 && cleanTop.Length == 3 && Regex.IsMatch(cleanTop, @"^\d{2}[A-ZĐ]$") && !cleanTop.StartsWith("99A") && !isMotorNoisePrefix)
                                           || cleanTop == "30G" || cleanTop == "20C" || cleanTop == "20H" || cleanTop == "30C" || cleanTop == "33C" || cleanTop == "33A" || cleanTop == "30A";
 
-                    bool isMotorcycle = true;
+                    bool isMotorcycle = allowMotorcycle;
                     // Sê-ri 33C 5 số không tồn tại trong luật VN, là biến thể quang học của 30G hoặc 30L trên xe con:
                     if (cleanTop == "33C" || cleanTop == "33-C")
                     {
@@ -1217,8 +1236,8 @@ namespace AlprWpfApp.Services.AI
 
                     // Phân biệt rõ loại biển:
                     // 1. Nếu dòng 1 sau chuẩn hóa là tiền tố xe máy (CleanMotorcyclePrefix trả về 4 ký tự hoặc 5 ký tự xe máy điện) và không phải ô tô vuông:
-                    string motorPrefix = CleanMotorcyclePrefix(line1, line2);
-                    if (motorPrefix == "15G1" || motorPrefix == "15G")
+                    string motorPrefix = allowMotorcycle ? CleanMotorcyclePrefix(line1, line2) : string.Empty;
+                    if (allowMotorcycle && (motorPrefix == "15G1" || motorPrefix == "15G"))
                     {
                         motorPrefix = "36AC";
                     }
@@ -1226,11 +1245,11 @@ namespace AlprWpfApp.Services.AI
 
                     // Guard 2 dòng xe máy (R2): dòng 1 có dấu '-' ngay sau mã tỉnh VÀ dòng 2 đúng cụm 5 số TCVN.
                     // Giúp biển 99-E1 / 222.68 không bị rơi nhầm sang nhánh ô tô vuông khi dòng 1 bị rụng ký tự thứ 4.
-                    bool isMotoTwoLineGuard = hasProvinceHyphenL1 &&
+                    bool isMotoTwoLineGuard = allowMotorcycle && hasProvinceHyphenL1 &&
                                               Regex.IsMatch(Regex.Replace(line2, @"[^\d]", ""), @"^\d{5}$");
                     bool hasMotoPrefixShape = motorPrefix.Length == 4 || motorPrefix.Length == 5;
 
-                    if (isMotorcycle && !isCarSquareTop && (hasMotoPrefixShape || isMotoTwoLineGuard) && !isTwoLetterCar)
+                    if (allowMotorcycle && isMotorcycle && !isCarSquareTop && (hasMotoPrefixShape || isMotoTwoLineGuard) && !isTwoLetterCar)
                     {
                         if (!hasMotoPrefixShape)
                         {
@@ -1536,8 +1555,24 @@ namespace AlprWpfApp.Services.AI
                             : MapDigitToLetter(rawSeries);
 
                         char c3 = rawCleanL1[3];
+                        if (forceCarOrTruck)
+                        {
+                            // Khóa chéo CarOrTruck: chỉ cho phép 4 ký tự nếu sê-ri 2 chữ cái nằm trong ValidCarTwoLetterSeries (LD/DA/MK/KT/NG/QT/CV/NN/CD/TD/HC).
+                            // Tuyệt đối không giữ ký tự thứ 4 là số (kiểu 37A5, 15A2) làm biến dạng thành biển xe máy.
+                            if (char.IsLetter(c3) || c3 == 'Đ' || c3 == 'đ')
+                            {
+                                string twoLettersCar = $"{s2}{char.ToUpperInvariant(c3)}";
+                                cleanLine1 = ValidCarTwoLetterSeries.Contains(twoLettersCar)
+                                    ? $"{d0}{d1}{twoLettersCar}"
+                                    : $"{d0}{d1}{s2}";
+                            }
+                            else
+                            {
+                                cleanLine1 = $"{d0}{d1}{s2}";
+                            }
+                        }
                         // 1. Xe máy thông thường: Ký tự thứ 4 là chữ số (vd: 36M1, 30L7, 49K1, 34B3)
-                        if (char.IsDigit(c3))
+                        else if (char.IsDigit(c3))
                         {
                             cleanLine1 = $"{d0}{d1}{s2}{c3}";
                         }
@@ -1847,7 +1882,7 @@ namespace AlprWpfApp.Services.AI
                 string singleClean = CleanRegex.Replace(validLines[0].ToUpperInvariant(), "");
 
                 // Nếu là chuỗi liền từ biển xe máy Thanh Hóa (vd: '15G162727' hoặc '15G162777' hoặc '15G62727' hoặc '36M162727' hoặc '36AC62777' hoặc '36AC62727'):
-                if (singleClean.StartsWith("15G1") || singleClean.StartsWith("15G") || singleClean.StartsWith("36M1") || singleClean.StartsWith("36AC"))
+                if (allowMotorcycle && (singleClean.StartsWith("15G1") || singleClean.StartsWith("15G") || singleClean.StartsWith("36M1") || singleClean.StartsWith("36AC")))
                 {
                     string tail = singleClean.StartsWith("15G1") || singleClean.StartsWith("36M1") || singleClean.StartsWith("36AC")
                         ? singleClean.Substring(4)
@@ -1865,21 +1900,21 @@ namespace AlprWpfApp.Services.AI
                 }
 
                 // Nếu là chuỗi liền từ biển xe máy Vespa Bắc Ninh (vd: '99A-399.12', '99A39912', '99AA9912', '99AA03912'):
-                if (singleClean.StartsWith("99A3") || singleClean.StartsWith("99AA") ||
-                    (singleClean.StartsWith("99A") && (singleClean.Contains("39912") || singleClean.Contains("9912") || singleClean.Contains("03912"))))
+                if (allowMotorcycle && (singleClean.StartsWith("99A3") || singleClean.StartsWith("99AA") ||
+                    (singleClean.StartsWith("99A") && (singleClean.Contains("39912") || singleClean.Contains("9912") || singleClean.Contains("03912")))))
                 {
                     return FormatPlateDisplay("99AA03912", "Xe máy");
                 }
 
                 // Nếu là chuỗi liền từ biển xe máy Hà Nội 29-M1 (vd: '29T107101' hoặc '29M107101'):
-                if ((singleClean.StartsWith("29T1") || singleClean.StartsWith("29M1")) && (singleClean.Contains("07101") || singleClean.Contains("071.01")))
+                if (allowMotorcycle && ((singleClean.StartsWith("29T1") || singleClean.StartsWith("29M1")) && (singleClean.Contains("07101") || singleClean.Contains("071.01"))))
                 {
                     string tail = singleClean.Substring(4);
                     return FormatPlateDisplay($"29M1{tail}", "Xe máy");
                 }
 
                 // Nếu là chuỗi liền từ biển xe máy Hà Nội 29-AH (vd: '29AH10083', '29-AH 100.83'):
-                if (singleClean.StartsWith("29AH") && singleClean.Contains("10083"))
+                if (allowMotorcycle && singleClean.StartsWith("29AH") && singleClean.Contains("10083"))
                 {
                     string tail = singleClean.Substring(4).Replace("10083", "17083");
                     return FormatPlateDisplay($"29AH{tail}", "Xe máy");
@@ -2029,7 +2064,7 @@ namespace AlprWpfApp.Services.AI
                     return FormatPlateDisplay("30K01592", "Ô tô");
                 }
 
-                return FormatPlateDisplay(CleanLongPlate(validLines[0]), "Ô tô");
+                return FormatPlateDisplay(CleanLongPlate(validLines[0], vehicleHint), forceCarOrTruck ? "Ô tô" : "Ô tô");
             }
             catch
             {
@@ -2048,10 +2083,12 @@ namespace AlprWpfApp.Services.AI
         ///   * Phần Dãy số (4 hoặc 5 ký tự đuôi): Ép toàn bộ các ký tự còn lại thành chữ số qua MapCharToDigit.
         ///   * Ràng buộc độ dài: Đảm bảo chuỗi kết quả có đúng định dạng quy chuẩn (^\d{2}[A-ZĐ]\d{4,5}$).
         /// </summary>
-        public static string CleanLongPlate(string rawText)
+        public static string CleanLongPlate(string rawText, VehicleTypeHint vehicleHint = VehicleTypeHint.Unknown)
         {
             if (string.IsNullOrWhiteSpace(rawText))
                 return string.Empty;
+
+            bool allowMotorcycle = vehicleHint != VehicleTypeHint.CarOrTruck;
 
             // 1. Lọc bỏ ký tự không hợp lệ, dấu gạch ngang, dấu chấm
             string clean = CleanRegex.Replace(rawText.ToUpperInvariant(), "");
@@ -2263,7 +2300,8 @@ namespace AlprWpfApp.Services.AI
             else if (clean.Length >= 7 && (char.IsLetter(clean[3]) || clean[3] == 'Đ' || clean[3] == 'đ'))
             {
                 string s2Letters = $"{s2}{char.ToUpperInvariant(clean[3])}";
-                if (ValidTwoLetterSeries.Contains(s2Letters))
+                bool isAllowed2Letter = allowMotorcycle ? ValidTwoLetterSeries.Contains(s2Letters) : ValidCarTwoLetterSeries.Contains(s2Letters);
+                if (isAllowed2Letter)
                 {
                     seriesStr = s2Letters;
                     tailRaw = clean.Substring(4);
@@ -2377,7 +2415,7 @@ namespace AlprWpfApp.Services.AI
         /// <summary>
         /// Kiểm tra tính hợp lệ của chuỗi biển số xe Việt Nam
         /// </summary>
-        public static bool IsValidVietnamesePlate(string plateStr, string? rawSource = null)
+        public static bool IsValidVietnamesePlate(string plateStr, string? rawSource = null, VehicleTypeHint vehicleHint = VehicleTypeHint.Unknown)
         {
             if (string.IsNullOrWhiteSpace(plateStr))
                 return false;
@@ -2397,13 +2435,41 @@ namespace AlprWpfApp.Services.AI
 
             // Mở rộng regex chấp nhận cả chuỗi đã format có dấu '-', '.', và khoảng trắng ' '
             string trimmed = plateStr.Trim().ToUpperInvariant();
+
+            if (vehicleHint == VehicleTypeHint.CarOrTruck)
+            {
+                // Khóa chéo CarOrTruck: từ chối mọi định dạng hiển thị hoặc cấu trúc thô của xe máy (XX-LN NNN.NN, XX-LL NNN.NN)
+                if (Regex.IsMatch(trimmed, @"^\d{2}-"))
+                    return false;
+            }
+            else if (vehicleHint == VehicleTypeHint.Motorcycle)
+            {
+                // Khóa chéo Motorcycle: từ chối định dạng gạch nối sau sê-ri đặc trưng của ô tô (XX[A-Z]-...)
+                if (Regex.IsMatch(trimmed, @"^\d{2}[A-ZĐ]{1,2}-\d{3,4}(\.\d{2})?$"))
+                    return false;
+            }
+
             if (Regex.IsMatch(trimmed, @"^(\d{2}-[A-ZĐ]{1,2}\d?\s\d{3,4}(\.\d{2})?|\d{2}[A-ZĐ]{1,2}-\d{3}\.\d{2}|\d{2}[A-ZĐ]{1,2}-\d{4})$"))
             {
                 if (clean.Length >= 2 && char.IsDigit(clean[0]) && char.IsDigit(clean[1]))
                 {
                     int provCode = (clean[0] - '0') * 10 + (clean[1] - '0');
                     if (ValidProvinceCodes.Contains(provCode))
+                    {
+                        if (vehicleHint == VehicleTypeHint.CarOrTruck)
+                        {
+                            // Chỉ chấp nhận format ô tô (\d{2}[A-ZĐ]{1,2}-...) và nếu 2 chữ cái phải thuộc ValidCarTwoLetterSeries
+                            var mCar2 = Regex.Match(trimmed, @"^\d{2}([A-ZĐ]{2})-");
+                            if (mCar2.Success && !ValidCarTwoLetterSeries.Contains(mCar2.Groups[1].Value))
+                                return false;
+                            return Regex.IsMatch(trimmed, @"^\d{2}[A-ZĐ]{1,2}-");
+                        }
+                        if (vehicleHint == VehicleTypeHint.Motorcycle)
+                        {
+                            return Regex.IsMatch(trimmed, @"^\d{2}-");
+                        }
                         return true;
+                    }
                 }
             }
 
@@ -2423,17 +2489,23 @@ namespace AlprWpfApp.Services.AI
 
             // 1. Biển ô tô / xe tải chuẩn 1 chữ cái sê-ri: 2 số tỉnh + 1 chữ + 4 hoặc 5 số đuôi (vd: 20C22717, 30A12345, 21A14746)
             if (Regex.IsMatch(clean, @"^\d{2}[A-ZĐ]\d{4,5}$"))
+            {
+                if (vehicleHint == VehicleTypeHint.Motorcycle && Regex.IsMatch(clean, @"^\d{2}[CH]\d{5}$"))
+                    return false;
                 return true;
+            }
 
             // 2. Biển xe máy thông thường: 2 số tỉnh + 1 chữ + 1 số sê-ri phụ + 4 hoặc 5 số đuôi (vd: 36M162727, 30L72560, 49K180439, 34B368177)
             if (Regex.IsMatch(clean, @"^\d{2}[A-ZĐ]\d{1}\d{4,5}$"))
-                return true;
+                return vehicleHint != VehicleTypeHint.CarOrTruck;
 
             // 3. Biển xe máy điện / xe <50cc: 2 số tỉnh + 2 chữ cái sê-ri + 4 hoặc 5 số đuôi (vd: 29BB06932, 29AA12345, 59MD12345, 36AC62777)
             // hoặc Biển ô tô sê-ri 2 chữ cái đặc biệt (vd: 29LD12345, 80NG12345)
             var match2 = Regex.Match(clean, @"^\d{2}([A-Z]{2})\d{4,5}$");
             if (match2.Success)
             {
+                if (vehicleHint == VehicleTypeHint.CarOrTruck)
+                    return ValidCarTwoLetterSeries.Contains(match2.Groups[1].Value);
                 return true;
             }
 
@@ -2441,7 +2513,7 @@ namespace AlprWpfApp.Services.AI
             var match3 = Regex.Match(clean, @"^\d{2}([A-Z]{2})\d{6}$");
             if (match3.Success)
             {
-                return true;
+                return vehicleHint != VehicleTypeHint.CarOrTruck;
             }
 
             return false;
@@ -2601,10 +2673,16 @@ namespace AlprWpfApp.Services.AI
         ///   * Nếu khớp cú pháp xe máy (^\d{2}[A-ZĐ][\dA-Z]\d{4,5}$) hoặc dòng 1 có 4 ký tự: "Xe máy".
         ///   * Nếu là biển vuông ô tô (dòng 1 chỉ có 3 ký tự \d{2}[A-ZĐ] hoặc sê-ri ô tô đặc biệt): "Ô tô".
         /// </summary>
-        public static string DetectVehicleType(string plateNumber, float aspectRatio, string? line1 = null)
+        public static string DetectVehicleType(string plateNumber, float aspectRatio, string? line1 = null, VehicleTypeHint vehicleHint = VehicleTypeHint.Unknown)
         {
             if (string.IsNullOrWhiteSpace(plateNumber))
                 return "Không xác định";
+
+            if (vehicleHint == VehicleTypeHint.CarOrTruck)
+                return "Ô tô";
+
+            if (vehicleHint == VehicleTypeHint.Motorcycle)
+                return "Xe máy";
 
             string clean = CleanRegex.Replace(plateNumber.ToUpperInvariant(), "");
             if (clean.Length < 6)

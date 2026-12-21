@@ -14,6 +14,10 @@ namespace AlprSdk.Models
         public string VehicleType { get; set; } = "Không xác định";
         public string PlateColor { get; set; } = "Trắng";
         public float DetectionConfidence { get; set; }
+        /// <summary>
+        /// Độ tin cậy OCR thực tế từ PARSeq (0.0f .. 1.0f), tách biệt khỏi ngưỡng hiển thị UI.
+        /// </summary>
+        public float RawConfidence { get; set; }
         public double YoloInferenceMs { get; set; }
         public double ParseqInferenceMs { get; set; }
         public double TotalProcessingMs { get; set; }

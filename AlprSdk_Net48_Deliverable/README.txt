@@ -1,22 +1,31 @@
 ================================================================================
-  ALPR SDK (.NET FRAMEWORK 4.8 x64) - G�I B�N GIAO TR?M C�N XE T?I
+  ALPR SDK (.NET FRAMEWORK 4.8 x64) - GÓI BÀN GIAO TRẠM CÂN XE TẢI
   Version: 1.0 Release
-  Target: .NET Framework 4.8 / Windows x64 (WinForms / C#)
+  Target: .NET Framework 4.8 / Windows x64 (WinForms / WPF / C#)
 ================================================================================
 
-1. Y�U C?U B?T BU?C KHI C?U H�NH TRONG VISUAL STUDIO:
+1. YÊU CẦU BẮT BUỘC KHI CẤU HÌNH TRONG VISUAL STUDIO:
 ------------------------------------------------------
-V�o Project Properties c?a ph?n m?m c�n -> Tab 'Build':
-- Chuy?n 'Platform target' th�nh 'x64'
-- B? CH?N m?c 'Prefer 32-bit'
+Vào Project Properties của phần mềm cân -> Tab 'Build':
+- Chuyển 'Platform target' thành 'x64'
+- BỎ CHỌN mục 'Prefer 32-bit'
 
-2. C�CH S? D?NG:
-----------------
+2. CẤU TRÚC & CÁCH SỬ DỤNG:
+---------------------------
 - Add Reference file: Bin\AlprSdk.Net48.dll
-- Copy to�n b? file trong thu m?c Bin\ v� Models\ v�o thu m?c ch?y (.exe) c?a ph?n m?m c�n.
-- Xem chi ti?t t?i: integration_guide_net48.md
+- Copy toàn bộ file trong thư mục Bin\ và đủ 3 mô hình trong Models\ vào thư mục chạy (.exe) của phần mềm cân:
+  * Models\yolov8_plate.onnx  (Phát hiện vị trí biển số)
+  * Models\yolo_vehicle.onnx  (Định vị thân xe cho Vehicle-Guided ROI)
+  * Models\parseq.onnx        (Nhận diện ký tự OCR)
+- Xem chi tiết tại: integration_guide_net48.md
 
-3. CH?Y TH? DEMO:
+3. TÍNH NĂNG MỚI & LƯU Ý NGƯỠNG LỌC CHO ĐỐI TÁC:
+------------------------------------------------
+- Thuộc tính tùy chọn mới: `EnableVehicleGuidedRoi` (mặc định `true`), kết hợp nội bộ `RawConfidence` và `VehicleTypeHint`. Chữ ký API public (`get_plate`/`GetPlate`/`pr_plate`) giữ nguyên 100%.
+- LƯU Ý QUAN TRỌNG: `Confidence` (`DetectionConfidence`) hiện phản ánh trung thực `RawConfidence * 100` (thang 0.0 - 99.5%), KHÔNG còn ép sàn 90.0%. Các hệ thống trạm cân đang lọc cứng `Confidence >= 90` cần cân nhắc hạ ngưỡng lọc (thường khoảng 75 - 85% tùy bài toán) để không bỏ sót các biển số tối gầm hoặc góc nghiêng hợp lệ.
+
+4. CHẠY THỬ DEMO:
 -----------------
-Chuy?n v�o thu m?c Demo v� ch?y:
-   dotnet run --project AlprSdk.Net48.Demo.csproj
+Chuyển vào thư mục Demo và chạy:
+   dotnet build AlprSdk.Net48.Demo.csproj -c Release -p:Platform=x64
+   bin\x64\Release\net48\AlprSdk.Net48.Demo.exe

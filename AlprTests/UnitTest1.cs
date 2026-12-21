@@ -3334,5 +3334,381 @@ namespace AlprTests
             Assert.True(vm.IsAutoInference);
         }
 
+        [Fact]
+        public void TestVehicleTypeHint_LocksCarOrTruck_AndSeparatesRawConfidence()
+        {
+            // 1. Ràng buộc CarOrTruck: không bao giờ rẽ nhánh format xe máy ('XX-LN', 'XX-LL') dù OCR dòng 1 có ký tự thứ 4 nhiễu
+            Assert.Equal("37A-555.55", PlatePostProcessor.ProcessRawTextsToCleanPlate(
+                new List<string> { "37A5", "555.55" }, AlprWpfApp.Models.VehicleTypeHint.CarOrTruck));
+            Assert.Equal("37A-555.55", PlatePostProcessor.ProcessRawTextsToCleanPlate(
+                new List<string> { "37-A", "555.55" }, AlprWpfApp.Models.VehicleTypeHint.CarOrTruck));
+            Assert.Equal("15A-285.72", PlatePostProcessor.ProcessRawTextsToCleanPlate(
+                new List<string> { "15A28572" }, AlprWpfApp.Models.VehicleTypeHint.CarOrTruck));
+            Assert.Equal("20C-087.78", PlatePostProcessor.ProcessRawTextsToCleanPlate(
+                new List<string> { "20C", "087.78" }, AlprWpfApp.Models.VehicleTypeHint.CarOrTruck));
+
+            // 2. Bảo vệ tiền tố xe con hợp lệ (15K, 15G, 29G, 37A, 15A) không bị heuristic xe máy biến đổi khi CarOrTruck
+            Assert.Equal("15K", PlatePostProcessor.CleanPrefix("15K", AlprWpfApp.Models.VehicleTypeHint.CarOrTruck));
+            Assert.Equal("15G", PlatePostProcessor.CleanPrefix("15G", AlprWpfApp.Models.VehicleTypeHint.CarOrTruck));
+            Assert.Equal("37A", PlatePostProcessor.CleanPrefix("37A", AlprWpfApp.Models.VehicleTypeHint.CarOrTruck));
+            Assert.Equal("15A", PlatePostProcessor.CleanPrefix("15A", AlprWpfApp.Models.VehicleTypeHint.CarOrTruck));
+            Assert.Equal("29LD", PlatePostProcessor.CleanPrefix("29LD12345", AlprWpfApp.Models.VehicleTypeHint.CarOrTruck));
+
+            // 3. IsValidVietnamesePlate với hint CarOrTruck phải từ chối mọi format xe máy
+            Assert.False(PlatePostProcessor.IsValidVietnamesePlate("20-T5 555.55", null, AlprWpfApp.Models.VehicleTypeHint.CarOrTruck));
+            Assert.False(PlatePostProcessor.IsValidVietnamesePlate("15-A2 298.52", null, AlprWpfApp.Models.VehicleTypeHint.CarOrTruck));
+            Assert.False(PlatePostProcessor.IsValidVietnamesePlate("29-CA 292.23", null, AlprWpfApp.Models.VehicleTypeHint.CarOrTruck));
+            Assert.False(PlatePostProcessor.IsValidVietnamesePlate("20-H5 207.05", null, AlprWpfApp.Models.VehicleTypeHint.CarOrTruck));
+            Assert.True(PlatePostProcessor.IsValidVietnamesePlate("37A-555.55", null, AlprWpfApp.Models.VehicleTypeHint.CarOrTruck));
+            Assert.True(PlatePostProcessor.IsValidVietnamesePlate("15A-285.72", null, AlprWpfApp.Models.VehicleTypeHint.CarOrTruck));
+            Assert.True(PlatePostProcessor.IsValidVietnamesePlate("29LD-123.45", null, AlprWpfApp.Models.VehicleTypeHint.CarOrTruck));
+
+            // 4. DetectVehicleType với hint CarOrTruck luôn trả "Ô tô"
+            Assert.Equal("Ô tô", PlatePostProcessor.DetectVehicleType("37A-555.55", 1.25f, "37A", AlprWpfApp.Models.VehicleTypeHint.CarOrTruck));
+            Assert.Equal("Ô tô", PlatePostProcessor.DetectVehicleType("15A-285.72", 2.05f, "15A28572", AlprWpfApp.Models.VehicleTypeHint.CarOrTruck));
+
+            // 5. Hồi quy biển xe máy khi Unknown / Motorcycle
+            Assert.Equal("18-BA 028.46", PlatePostProcessor.ProcessRawTextsToCleanPlate(new List<string> { "18-BA", "028.46" }));
+            Assert.Equal("36-AF 759.46", PlatePostProcessor.ProcessRawTextsToCleanPlate(new List<string> { "36-AF", "759.46" }));
+            Assert.Equal("30-L7 2560", PlatePostProcessor.ProcessRawTextsToCleanPlate(new List<string> { "30-L7", "2560" }));
+            Assert.Equal("29-BG 054.30", PlatePostProcessor.ProcessRawTextsToCleanPlate(new List<string> { "29-BG", "054.30" }));
+            Assert.Equal("99-E1 222.68", PlatePostProcessor.ProcessRawTextsToCleanPlate(new List<string> { "99-E1", "222.68" }));
+            Assert.Equal("29-AL 123.45", PlatePostProcessor.ProcessRawTextsToCleanPlate(new List<string> { "29-AL", "123.45" }));
+        }
+
+        [Fact]
+        public void TestDualHypothesisAspectRatioZone_And_TrimDarkShadowSafety()
+        {
+            string baseDir = AppDomain.CurrentDomain.BaseDirectory;
+            string yoloPath = Path.Combine(baseDir, "Models", "yolov8_plate.onnx");
+            string parseqPath = Path.Combine(baseDir, "Models", "parseq.onnx");
+            string vehiclePath = Path.Combine(baseDir, "Models", "yolo_vehicle.onnx");
+            if (!File.Exists(yoloPath)) yoloPath = Path.GetFullPath(Path.Combine(baseDir, "..", "..", "..", "..", "models", "yolov8_plate.onnx"));
+            if (!File.Exists(parseqPath)) parseqPath = Path.GetFullPath(Path.Combine(baseDir, "..", "..", "..", "..", "models", "parseq.onnx"));
+            if (!File.Exists(vehiclePath)) vehiclePath = Path.GetFullPath(Path.Combine(baseDir, "..", "..", "..", "..", "models", "yolo_vehicle.onnx"));
+
+            using var ocr = new ParseqRecognizer(parseqPath);
+            using var engine = new AlprPipelineEngine(yoloPath, parseqPath, vehiclePath);
+
+            // 1. Tạo ảnh crop biển 1 dòng nghiêng có tỷ lệ lưỡng lự W/H ≈ 2.05 (nằm trong 1.55..2.50):
+            //    đảm bảo Dual-Hypothesis chọn H1 (15A-285.72) thay vì chém đôi ra biển xe máy
+            using (var canvas = new Mat(90, 185, MatType.CV_8UC3, new Scalar(235, 235, 235)))
+            {
+                Cv2.Rectangle(canvas, new OpenCvSharp.Rect(4, 4, 177, 82), new Scalar(30, 30, 30), 2);
+                Cv2.PutText(canvas, "15A-285.72", new OpenCvSharp.Point(10, 56), HersheyFonts.HersheySimplex, 0.90, new Scalar(15, 15, 15), 2);
+                var center = new Point2f(canvas.Cols / 2f, canvas.Rows / 2f);
+                using var rot = Cv2.GetRotationMatrix2D(center, 7.0, 1.0);
+                using var skewed1Line = new Mat();
+                Cv2.WarpAffine(canvas, skewed1Line, rot, canvas.Size(), InterpolationFlags.Cubic, BorderTypes.Replicate);
+
+                var (lines, conf) = ocr.RecognizePlateLines(skewed1Line, AlprWpfApp.Models.VehicleTypeHint.CarOrTruck);
+                string clean = PlatePostProcessor.ProcessRawTextsToCleanPlate(lines, AlprWpfApp.Models.VehicleTypeHint.CarOrTruck);
+                _output.WriteLine($"[DualHyp 1-line W/H={(float)skewed1Line.Cols/skewed1Line.Rows:F2}] Raw=[{string.Join(" | ", lines)}] Clean={clean} Conf={conf:F3}");
+                Assert.True(PlatePostProcessor.IsValidVietnamesePlate(clean, null, AlprWpfApp.Models.VehicleTypeHint.CarOrTruck));
+                Assert.Equal("Ô tô", PlatePostProcessor.DetectVehicleType(clean, (float)skewed1Line.Cols / skewed1Line.Rows, lines.FirstOrDefault(), AlprWpfApp.Models.VehicleTypeHint.CarOrTruck));
+            }
+
+            // 2. Tạo ảnh biển vuông 2 dòng bị pad ngang vào vùng 1.55..2.50 (W/H ≈ 1.90) -> H2 phải thắng H1
+            string sampleTruck = Path.GetFullPath(Path.Combine(baseDir, "..", "..", "..", "..", "samples", "sample_truck_yellow.png"));
+            if (File.Exists(sampleTruck))
+            {
+                using var origSq = Cv2.ImRead(sampleTruck); // 240x160 (ratio 1.50)
+                using var wideSq = new Mat(160, 310, MatType.CV_8UC3, new Scalar(15, 130, 180));
+                using (var roi = new Mat(wideSq, new OpenCvSharp.Rect(35, 0, origSq.Cols, origSq.Rows)))
+                    origSq.CopyTo(roi);
+
+                var (linesSq, confSq) = ocr.RecognizePlateLines(wideSq, AlprWpfApp.Models.VehicleTypeHint.CarOrTruck);
+                string cleanSq = PlatePostProcessor.ProcessRawTextsToCleanPlate(linesSq, AlprWpfApp.Models.VehicleTypeHint.CarOrTruck);
+                _output.WriteLine($"[DualHyp 2-line W/H={(float)wideSq.Cols/wideSq.Rows:F2}] Raw=[{string.Join(" | ", linesSq)}] Clean={cleanSq} Conf={confSq:F3}");
+                Assert.Equal("20C-227.17", cleanSq);
+            }
+
+            // 3. TrimDarkShadowMargins: cắt dải tối bên trái trên ảnh có nền chữ sáng, và không cắt phạm chữ trên ảnh sạch
+            using (var shadowTest = new Mat(60, 160, MatType.CV_8UC3, new Scalar(230, 230, 230)))
+            {
+                Cv2.Rectangle(shadowTest, new OpenCvSharp.Rect(0, 0, 50, 60), new Scalar(18, 18, 18), -1); // 31% dải tối bên trái
+                Cv2.PutText(shadowTest, "20C", new OpenCvSharp.Point(62, 26), HersheyFonts.HersheySimplex, 0.75, new Scalar(10, 10, 10), 2);
+                Cv2.PutText(shadowTest, "087.78", new OpenCvSharp.Point(56, 52), HersheyFonts.HersheySimplex, 0.75, new Scalar(10, 10, 10), 2);
+
+                using var trimmed = AlprPipelineEngine.TrimDarkShadowMargins(shadowTest);
+                _output.WriteLine($"[TrimDarkShadow] Orig={shadowTest.Cols}x{shadowTest.Rows} -> Trimmed={trimmed.Cols}x{trimmed.Rows}");
+                Assert.True(trimmed.Cols < shadowTest.Cols);
+                Assert.True(trimmed.Cols >= 24 && trimmed.Rows >= 14);
+            }
+
+            string sampleWhite = Path.GetFullPath(Path.Combine(baseDir, "..", "..", "..", "..", "samples", "sample_car_white.png"));
+            if (File.Exists(sampleWhite))
+            {
+                using var cleanCar = Cv2.ImRead(sampleWhite);
+                using var notTrimmed = AlprPipelineEngine.TrimDarkShadowMargins(cleanCar);
+                Assert.Equal(cleanCar.Cols, notTrimmed.Cols);
+                Assert.Equal(cleanCar.Rows, notTrimmed.Rows);
+            }
+
+            // 4. Ảnh không chứa biển số / bị che hoàn toàn không được bịa biển
+            using (var occluded = new Mat(480, 640, MatType.CV_8UC3, new Scalar(24, 24, 24)))
+            {
+                Cv2.Rectangle(occluded, new OpenCvSharp.Rect(220, 180, 200, 120), new Scalar(32, 32, 32), -1);
+                var occRes = engine.ProcessFrame(occluded);
+                Assert.False(occRes.IsSuccess);
+                Assert.Equal(0f, occRes.RawConfidence);
+            }
+        }
+
+        [Fact]
+        public void TestRealTruckUndercarriageRescue_And_MudguardRejection()
+        {
+            string baseDir = AppDomain.CurrentDomain.BaseDirectory;
+            string yoloPath = Path.Combine(baseDir, "Models", "yolov8_plate.onnx");
+            string parseqPath = Path.Combine(baseDir, "Models", "parseq.onnx");
+            string vehiclePath = Path.Combine(baseDir, "Models", "yolo_vehicle.onnx");
+            if (!File.Exists(yoloPath)) yoloPath = Path.GetFullPath(Path.Combine(baseDir, "..", "..", "..", "..", "models", "yolov8_plate.onnx"));
+            if (!File.Exists(parseqPath)) parseqPath = Path.GetFullPath(Path.Combine(baseDir, "..", "..", "..", "..", "models", "parseq.onnx"));
+            if (!File.Exists(vehiclePath)) vehiclePath = Path.GetFullPath(Path.Combine(baseDir, "..", "..", "..", "..", "models", "yolo_vehicle.onnx"));
+
+            using var engine = new AlprPipelineEngine(yoloPath, parseqPath, vehiclePath);
+
+            // 1. Bảo toàn các biển tối thật (20H-007.84, 20H-007.54, 20C-227.67)
+            string img8 = @"D:\ALPRProject-main\Resources\CropImg\testimages\InOutImage3  321689  2024_11_05_09_49_14.jpg";
+            if (File.Exists(img8))
+            {
+                using var m = Cv2.ImRead(img8);
+                var r = engine.ProcessFrame(m);
+                _output.WriteLine($"[321689] Plate={r.PlateNumber} Raw='{r.RawPlateText}' RawConf={r.RawConfidence:F3} Disp={r.DetectionConfidence:F1}% Veh={r.VehicleType} {r.PlateColor} Ms={r.TotalProcessingMs:F1}");
+                Assert.True(r.IsSuccess);
+                Assert.Equal("20H-007.54", r.PlateNumber);
+                Assert.True(r.RawConfidence >= 0.90f);
+            }
+
+            string img16 = @"D:\ALPRProject-main\Resources\CropImg\testimages\InOutImage3  366572  2024_11_05_06_13_59.jpg";
+            if (File.Exists(img16))
+            {
+                using var m = Cv2.ImRead(img16);
+                var r = engine.ProcessFrame(m);
+                _output.WriteLine($"[366572] Plate={r.PlateNumber} Raw='{r.RawPlateText}' RawConf={r.RawConfidence:F3} Disp={r.DetectionConfidence:F1}% Veh={r.VehicleType} {r.PlateColor} Ms={r.TotalProcessingMs:F1}");
+                Assert.True(r.IsSuccess);
+                Assert.Equal("20C-227.67", r.PlateNumber);
+            }
+
+            // 2. 422924 (gầm tối 20C-235.74) với cả ScaleRoi mặc định lẫn ScaleRoi rộng (0, 0.01, 0.87, 0.98)
+            string img422924 = @"D:\ALPRProject-main\Resources\CropImg\testimages\InOutImage3  422924  2024_11_05_12_58_15.jpg";
+            if (File.Exists(img422924))
+            {
+                using var m = Cv2.ImRead(img422924);
+                foreach (var roi in new[] { new Rect2f(0.22f, 0.10f, 0.56f, 0.88f), new Rect2f(0f, 0.01f, 0.87f, 0.98f) })
+                {
+                    engine.ScaleRoi = roi;
+                    var r = engine.ProcessFrame(m);
+                    _output.WriteLine($"[422924 ROI=({roi.X},{roi.Y},{roi.Width},{roi.Height})] Plate={r.PlateNumber} Raw='{r.RawPlateText}' RawConf={r.RawConfidence:F3} Disp={r.DetectionConfidence:F1}% Veh={r.VehicleType} {r.PlateColor} Ms={r.TotalProcessingMs:F1}");
+                    Assert.True(r.IsSuccess);
+                    Assert.Equal("20C-235.74", r.PlateNumber);
+                    Assert.Equal("Ô tô", r.VehicleType);
+                }
+            }
+
+            // 3. 432238 (không được trả nhầm tấm chắn bùn 20-H5 207.05; cứu hộ Gamma 0.48 + 2x bắt đúng 20C-235.74)
+            string img432238 = @"D:\ALPRProject-main\Resources\CropImg\testimages\InOutImage3  432238  2024_11_05_08_48_25.jpg";
+            if (File.Exists(img432238))
+            {
+                using var m = Cv2.ImRead(img432238);
+                // Kiểm tra trực tiếp bộ lọc chắn bùn tại vùng [867, 448, 54x48]
+                using (var mudguardCrop = new Mat(m, new OpenCvSharp.Rect(867, 448, 54, 48)))
+                {
+                    Assert.True(AlprPipelineEngine.IsLowQualityMudguardOrNoiseRegion(
+                        mudguardCrop, 0.25f, 0.6484f, new List<string> { "20H.57.57", "207057" }, "20-H5 207.05"));
+                }
+
+                foreach (var roi in new[] { new Rect2f(0.22f, 0.10f, 0.56f, 0.88f), new Rect2f(0f, 0.01f, 0.87f, 0.98f) })
+                {
+                    engine.ScaleRoi = roi;
+                    var r = engine.ProcessFrame(m);
+                    _output.WriteLine($"[432238 ROI=({roi.X},{roi.Y},{roi.Width},{roi.Height})] Plate={r.PlateNumber} Raw='{r.RawPlateText}' RawConf={r.RawConfidence:F3} Disp={r.DetectionConfidence:F1}% Veh={r.VehicleType} {r.PlateColor} Ms={r.TotalProcessingMs:F1}");
+                    Assert.NotEqual("20-H5 207.05", r.PlateNumber);
+                    Assert.True(r.IsSuccess);
+                    Assert.Equal("20C-235.74", r.PlateNumber);
+                    Assert.Equal("Ô tô", r.VehicleType);
+                }
+            }
+
+            // 4. 399319 (xe ben 20C-087.78 bị lệch khung sang trái ôm mảng tối)
+            string img399319 = @"D:\ALPRProject-main\Resources\CropImg\testimages\InOutImage3  399319  2024_11_05_14_13_45.jpg";
+            if (File.Exists(img399319))
+            {
+                using var m = Cv2.ImRead(img399319);
+                foreach (var roi in new[] { new Rect2f(0.22f, 0.10f, 0.56f, 0.88f), new Rect2f(0f, 0.01f, 0.87f, 0.98f) })
+                {
+                    engine.ScaleRoi = roi;
+                    var r = engine.ProcessFrame(m);
+                    _output.WriteLine($"[399319 ROI=({roi.X},{roi.Y},{roi.Width},{roi.Height})] Plate={r.PlateNumber} Raw='{r.RawPlateText}' RawConf={r.RawConfidence:F3} Disp={r.DetectionConfidence:F1}% Veh={r.VehicleType} {r.PlateColor} Ms={r.TotalProcessingMs:F1}");
+                    Assert.True(r.IsSuccess);
+                    Assert.Equal("20C-087.78", r.PlateNumber);
+                    Assert.Equal("Ô tô", r.VehicleType);
+                    // Bỏ ép sàn 90.0%: DetectionConfidence phải phản ánh trung thực RawConfidence (làm tròn 1 chữ số)
+                    Assert.True(r.DetectionConfidence < 90.0f && r.DetectionConfidence >= 75.0f);
+                    Assert.Equal((float)Math.Round(Math.Clamp(r.RawConfidence * 100.0f, 0.0f, 99.5f), 1), r.DetectionConfidence);
+                }
+            }
+        }
+
+        [Fact]
+        public void TestTrimDarkShadow_AntiOverfit_EdgeCases()
+        {
+            // 1. Biển bị bóng râm chéo một nửa (nửa trái tối hơn 45% nhưng vẫn có nét chữ) -> không được cắt phạm nửa trái
+            using (var halfShadow = new Mat(50, 180, MatType.CV_8UC3, new Scalar(230, 230, 230)))
+            {
+                Cv2.PutText(halfShadow, "30A-123.45", new OpenCvSharp.Point(6, 36), HersheyFonts.HersheySimplex, 0.90, new Scalar(15, 15, 15), 2);
+                for (int y = 0; y < halfShadow.Rows; y++)
+                {
+                    int shadowLimit = (int)(halfShadow.Cols * 0.48) - (y / 3);
+                    for (int x = 0; x < shadowLimit; x++)
+                    {
+                        var pix = halfShadow.At<Vec3b>(y, x);
+                        halfShadow.Set(y, x, new Vec3b((byte)(pix.Item0 * 0.55), (byte)(pix.Item1 * 0.55), (byte)(pix.Item2 * 0.55)));
+                    }
+                }
+                using var trimmed = AlprPipelineEngine.TrimDarkShadowMargins(halfShadow);
+                Assert.True(trimmed.Cols >= halfShadow.Cols * 0.90, $"Bóng râm chéo bị cắt quá sâu: {trimmed.Cols}/{halfShadow.Cols}");
+            }
+
+            // 2. Biển bẩn/mờ sát mép chữ -> không cắt phạm ký tự đầu/cuối
+            using (var dirtyEdge = new Mat(48, 170, MatType.CV_8UC3, new Scalar(210, 210, 210)))
+            {
+                Cv2.PutText(dirtyEdge, "29H-456.78", new OpenCvSharp.Point(5, 34), HersheyFonts.HersheySimplex, 0.85, new Scalar(25, 25, 25), 2);
+                Cv2.GaussianBlur(dirtyEdge, dirtyEdge, new OpenCvSharp.Size(3, 3), 0.9);
+                using var trimmed = AlprPipelineEngine.TrimDarkShadowMargins(dirtyEdge);
+                Assert.True(trimmed.Cols >= dirtyEdge.Cols * 0.90);
+            }
+
+            // 3. Biển xe máy 2 dòng hẹp -> bảo toàn cả 2 dòng và biên chữ
+            using (var narrowMoto = new Mat(76, 108, MatType.CV_8UC3, new Scalar(225, 225, 225)))
+            {
+                Cv2.PutText(narrowMoto, "99-E1", new OpenCvSharp.Point(6, 30), HersheyFonts.HersheySimplex, 0.72, new Scalar(15, 15, 15), 2);
+                Cv2.PutText(narrowMoto, "222.68", new OpenCvSharp.Point(6, 66), HersheyFonts.HersheySimplex, 0.72, new Scalar(15, 15, 15), 2);
+                using var trimmed = AlprPipelineEngine.TrimDarkShadowMargins(narrowMoto);
+                Assert.True(trimmed.Cols >= narrowMoto.Cols * 0.90);
+                Assert.True(trimmed.Rows >= narrowMoto.Rows * 0.90);
+            }
+
+            // 4. Ảnh đêm tương phản thấp nhưng chữ trải đều -> không cắt phạm ký tự
+            using (var lowContrast = new Mat(46, 160, MatType.CV_8UC3, new Scalar(95, 95, 95)))
+            {
+                Cv2.PutText(lowContrast, "15A-285.72", new OpenCvSharp.Point(6, 32), HersheyFonts.HersheySimplex, 0.80, new Scalar(48, 48, 48), 2);
+                using var trimmed = AlprPipelineEngine.TrimDarkShadowMargins(lowContrast);
+                Assert.True(trimmed.Cols >= lowContrast.Cols * 0.90);
+            }
+        }
+
+        [Fact]
+        public void TestFallbackVehicleGuard_EmptyScale_And_HonestConfidence()
+        {
+            var scaleRect = new OpenCvSharp.Rect(280, 72, 720, 634); // ScaleRoi mặc định trên 1280x720
+
+            // 1. Nền phẳng xám tối (bàn cân trống): bị rào chắn 0.25f loại hoàn toàn
+            using (var flatScale = new Mat(720, 1280, MatType.CV_8UC3, new Scalar(58, 60, 64)))
+            {
+                Cv2.Rectangle(flatScale, new OpenCvSharp.Rect(260, 80, 760, 600), new Scalar(68, 70, 74), 2);
+
+                var fakeFlatTruck = new AlprWpfApp.Models.VehicleDetectionBox
+                {
+                    BoundingBox = new OpenCvSharp.Rect(420, 140, 480, 460),
+                    Confidence = 0.29f,
+                    ClassId = 7,
+                    Label = "Truck"
+                };
+                Assert.False(VehicleDetector.IsPlausibleFallbackVehicle(fakeFlatTruck, scaleRect, flatScale));
+
+                var fakeHugeFrame = new AlprWpfApp.Models.VehicleDetectionBox
+                {
+                    BoundingBox = new OpenCvSharp.Rect(5, 5, 1270, 710),
+                    Confidence = 0.30f,
+                    ClassId = 7,
+                    Label = "Truck"
+                };
+                Assert.False(VehicleDetector.IsPlausibleFallbackVehicle(fakeHugeFrame, scaleRect, flatScale));
+
+                var fakeStrip = new AlprWpfApp.Models.VehicleDetectionBox
+                {
+                    BoundingBox = new OpenCvSharp.Rect(500, 100, 40, 500),
+                    Confidence = 0.31f,
+                    ClassId = 7,
+                    Label = "Truck"
+                };
+                Assert.False(VehicleDetector.IsPlausibleFallbackVehicle(fakeStrip, scaleRect, flatScale));
+
+                string baseDir = AppDomain.CurrentDomain.BaseDirectory;
+                string yoloPath = Path.Combine(baseDir, "Models", "yolov8_plate.onnx");
+                string parseqPath = Path.Combine(baseDir, "Models", "parseq.onnx");
+                string vehiclePath = Path.Combine(baseDir, "Models", "yolo_vehicle.onnx");
+                if (!File.Exists(yoloPath)) yoloPath = Path.GetFullPath(Path.Combine(baseDir, "..", "..", "..", "..", "models", "yolov8_plate.onnx"));
+                if (!File.Exists(parseqPath)) parseqPath = Path.GetFullPath(Path.Combine(baseDir, "..", "..", "..", "..", "models", "parseq.onnx"));
+                if (!File.Exists(vehiclePath)) vehiclePath = Path.GetFullPath(Path.Combine(baseDir, "..", "..", "..", "..", "models", "yolo_vehicle.onnx"));
+
+                using var engine = new AlprPipelineEngine(yoloPath, parseqPath, vehiclePath);
+                // Warmup
+                engine.ProcessFrame(flatScale);
+
+                var res = engine.ProcessFrame(flatScale);
+                _output.WriteLine($"[EmptyScale] IsSuccess={res.IsSuccess}, Veh={res.DetectedVehicleBox}, SubRoi={res.ActiveSubRoi}, TotalMs={res.TotalProcessingMs:F1}");
+                Assert.False(res.IsSuccess);
+                Assert.Null(res.DetectedVehicleBox);
+                Assert.Null(res.ActiveSubRoi);
+                Assert.Equal(0f, res.DetectionConfidence);
+                Assert.Equal(0f, res.RawConfidence);
+                Assert.True(res.TotalProcessingMs < 200.0);
+            }
+
+            // 2. Xe thật có kết cấu cạnh trong ScaleRoi vượt qua rào chắn 0.25f
+            using (var texturedScale = new Mat(720, 1280, MatType.CV_8UC3, new Scalar(70, 72, 75)))
+            {
+                Cv2.Rectangle(texturedScale, new OpenCvSharp.Rect(460, 110, 440, 420), new Scalar(30, 35, 45), -1);
+                Cv2.Rectangle(texturedScale, new OpenCvSharp.Rect(520, 150, 320, 160), new Scalar(185, 190, 195), -1);
+                var realFallbackTruck = new AlprWpfApp.Models.VehicleDetectionBox
+                {
+                    BoundingBox = new OpenCvSharp.Rect(460, 110, 440, 420),
+                    Confidence = 0.28f,
+                    ClassId = 7,
+                    Label = "Truck"
+                };
+                Assert.True(VehicleDetector.IsPlausibleFallbackVehicle(realFallbackTruck, scaleRect, texturedScale));
+            }
+        }
+
+        [Fact]
+        public void TestHowoTruckScaleRoiFallback_And_UnreadableRejection()
+        {
+            string baseDir = AppDomain.CurrentDomain.BaseDirectory;
+            string yoloPath = Path.Combine(baseDir, "Models", "yolov8_plate.onnx");
+            string parseqPath = Path.Combine(baseDir, "Models", "parseq.onnx");
+            string vehiclePath = Path.Combine(baseDir, "Models", "yolo_vehicle.onnx");
+            if (!File.Exists(yoloPath)) yoloPath = Path.GetFullPath(Path.Combine(baseDir, "..", "..", "..", "..", "models", "yolov8_plate.onnx"));
+            if (!File.Exists(parseqPath)) parseqPath = Path.GetFullPath(Path.Combine(baseDir, "..", "..", "..", "..", "models", "parseq.onnx"));
+            if (!File.Exists(vehiclePath)) vehiclePath = Path.GetFullPath(Path.Combine(baseDir, "..", "..", "..", "..", "models", "yolo_vehicle.onnx"));
+
+            using var engine = new AlprPipelineEngine(yoloPath, parseqPath, vehiclePath);
+
+            // 1. 629650 (HOWO cab-over 20H-001.89 nằm sát mép trên VehPlateRoi -> fallback ScaleRoi phải bắt chuẩn)
+            string img629650 = @"D:\ALPRProject-main\Resources\CropImg\testimages\InOutImage3  629650  2024_11_05_12_24_57.jpg";
+            if (File.Exists(img629650))
+            {
+                using var mat629 = Cv2.ImRead(img629650);
+                var r = engine.ProcessFrame(mat629);
+                _output.WriteLine($"[629650 HOWO] Success={r.IsSuccess}, Plate={r.PlateNumber}, RawConf={r.RawConfidence:F3}, Disp={r.DetectionConfidence:F1}%, Ms={r.TotalProcessingMs:F1}");
+                Assert.True(r.IsSuccess);
+                Assert.Equal("20H-001.89", r.PlateNumber);
+                Assert.Equal("Ô tô", r.VehicleType);
+                Assert.Equal("Vàng", r.PlateColor);
+            }
+
+            // 2. 285106 (biển gầm xe ben bị bùn che tối đen không đọc được, chữ sơn 20C-23 5 . 74 trên thùng phải bị loại)
+            string img285106 = @"D:\ALPRProject-main\Resources\CropImg\testimages\InOutImage3  285106  2024_11_05_17_25_06.jpg";
+            if (File.Exists(img285106))
+            {
+                using var mat285 = Cv2.ImRead(img285106);
+                var r = engine.ProcessFrame(mat285);
+                _output.WriteLine($"[285106 Mud-Obscured] Success={r.IsSuccess}, Plate={r.PlateNumber}, Ms={r.TotalProcessingMs:F1}");
+                Assert.False(r.IsSuccess);
+            }
+        }
+
     }
 }

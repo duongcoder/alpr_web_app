@@ -59,7 +59,7 @@ namespace AlprWpfApp.Services.AI
                 {
                     GraphOptimizationLevel = GraphOptimizationLevel.ORT_ENABLE_ALL,
                     ExecutionMode = ExecutionMode.ORT_SEQUENTIAL,
-                    IntraOpNumThreads = Environment.ProcessorCount,
+                    IntraOpNumThreads = Math.Min(4, Environment.ProcessorCount),
                     InterOpNumThreads = 1
                 };
 
