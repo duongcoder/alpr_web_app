@@ -779,7 +779,23 @@ namespace AlprWpfApp.Services.AI
 
                 if (ratio > 2.50f)
                 {
-                    var (singleLines, singleConf, _) = RecognizeSingleLineHypothesis(cropImg, vehicleHint);
+                    var (singleLines, singleConf, singleRaw) = RecognizeSingleLineHypothesis(cropImg, vehicleHint);
+                    string sClean = PlatePostProcessor.ProcessRawTextsToCleanPlate(singleLines, vehicleHint);
+                    bool sValid = PlatePostProcessor.IsValidVietnamesePlate(sClean, singleRaw, vehicleHint);
+                    // Khi nới lề ngang (padX = 10%) đẩy biển 2 dòng góc nghiêng ra vùng 2.50f..2.90f,
+                    // nếu nhánh 1 dòng chưa đạt >= 0.88f hoặc không hợp lệ TCVN thì đối chiếu thêm H2 (2 dòng).
+                    if (ratio <= 2.90f && (singleConf < 0.88f || !sValid))
+                    {
+                        var (sqLines, sqConf) = RecognizeSquarePlate(cropImg, vehicleHint);
+                        string sqRaw = string.Join(" | ", sqLines);
+                        string sqClean = PlatePostProcessor.ProcessRawTextsToCleanPlate(sqLines, vehicleHint);
+                        float sScore = ScoreDualHypothesis(singleLines, singleConf, singleRaw, sClean, ratio, vehicleHint, isTwoLineHypothesis: false);
+                        float qScore = ScoreDualHypothesis(sqLines, sqConf, sqRaw, sqClean, ratio, vehicleHint, isTwoLineHypothesis: true);
+                        if (qScore > sScore && sqLines.Count > 0)
+                        {
+                            return (sqLines, sqConf);
+                        }
+                    }
                     return (singleLines, singleConf);
                 }
 

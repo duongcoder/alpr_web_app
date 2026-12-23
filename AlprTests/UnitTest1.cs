@@ -3084,7 +3084,7 @@ namespace AlprTests
             int imgW = 1280;
             int imgH = 720;
 
-            // 1. Truck / Car: siết gọn X [10%..90%], Y [48%..94%] kẹp trong biên ảnh gốc
+            // 1. Truck / Bus: giữ nguyên X [10%..90%], Y [48%..94%] kẹp trong biên ảnh gốc
             var truck = new AlprWpfApp.Models.VehicleDetectionBox
             {
                 BoundingBox = new OpenCvSharp.Rect(300, 100, 500, 500),
@@ -3100,17 +3100,45 @@ namespace AlprTests
             Assert.True(truckRoi.Y >= 340); // Cắt sâu Y >= 48% loại chữ sơn đáy bửng thùng xe
             Assert.True(truckRoi.Bottom <= 570); // Giới hạn Y <= 94% loại mặt sàn cân
 
-            // Kiểm tra kẹp biên dưới khi xe sát mép đáy ảnh (320 + 0.94*450 = 743 > 720)
+            var bus = new AlprWpfApp.Models.VehicleDetectionBox
+            {
+                BoundingBox = new OpenCvSharp.Rect(200, 80, 600, 520),
+                Confidence = 0.90f,
+                ClassId = 5,
+                Label = "Bus"
+            };
+            var busRoi = AlprPipelineEngine.ComputeVehicleGuidedPlateRoi(bus, imgW, imgH);
+            Assert.Equal(200 + (int)Math.Floor(0.10f * 600), busRoi.X);
+            Assert.Equal(80 + (int)Math.Floor(0.48f * 520), busRoi.Y);
+            Assert.Equal((int)Math.Ceiling(200 + 0.90f * 600) - busRoi.X, busRoi.Width);
+            Assert.Equal((int)Math.Ceiling(80 + 0.94f * 520) - busRoi.Y, busRoi.Height);
+
+            // 1b. Car: tách riêng nhánh mở rộng X [-4%..104%], Y [28%..96%] (bao trọn biển gắn cao lưới tản nhiệt và xe lệch biên)
+            var midCar = new AlprWpfApp.Models.VehicleDetectionBox
+            {
+                BoundingBox = new OpenCvSharp.Rect(300, 100, 500, 400),
+                Confidence = 0.91f,
+                ClassId = 2,
+                Label = "Car"
+            };
+            var midCarRoi = AlprPipelineEngine.ComputeVehicleGuidedPlateRoi(midCar, imgW, imgH);
+            Assert.Equal((int)Math.Floor(300 - 0.04f * 500), midCarRoi.X);
+            Assert.Equal((int)Math.Floor(100 + 0.28f * 400), midCarRoi.Y);
+            Assert.Equal((int)Math.Ceiling(300 + 1.04f * 500) - midCarRoi.X, midCarRoi.Width);
+            Assert.Equal((int)Math.Ceiling(100 + 0.96f * 400) - midCarRoi.Y, midCarRoi.Height);
+
+            // Kiểm tra kẹp biên dưới và biên trái khi xe con sát mép ảnh
             var bottomCar = new AlprWpfApp.Models.VehicleDetectionBox
             {
-                BoundingBox = new OpenCvSharp.Rect(400, 320, 400, 450),
+                BoundingBox = new OpenCvSharp.Rect(10, 320, 400, 450),
                 Confidence = 0.91f,
                 ClassId = 2,
                 Label = "Car"
             };
             var bottomCarRoi = AlprPipelineEngine.ComputeVehicleGuidedPlateRoi(bottomCar, imgW, imgH);
+            Assert.Equal(0, bottomCarRoi.X); // 10 - 16 = -6 -> clamp 0
             Assert.True(bottomCarRoi.Bottom <= imgH);
-            Assert.Equal(320 + (int)Math.Floor(0.48f * 450), bottomCarRoi.Y);
+            Assert.Equal(320 + (int)Math.Floor(0.28f * 450), bottomCarRoi.Y);
 
             // 2. Motorcycle: X [-5%..105%], Y [25%..103%]
             var moto = new AlprWpfApp.Models.VehicleDetectionBox
@@ -3707,6 +3735,82 @@ namespace AlprTests
                 var r = engine.ProcessFrame(mat285);
                 _output.WriteLine($"[285106 Mud-Obscured] Success={r.IsSuccess}, Plate={r.PlateNumber}, Ms={r.TotalProcessingMs:F1}");
                 Assert.False(r.IsSuccess);
+            }
+        }
+
+        [Fact]
+        public void TestCarSubRoi_LowLightGammaRescue_PadX_And_ClippedFallback()
+        {
+            // 1. IsBoxClippedInSubRoi: chặn box chạm biên trong của Sub-ROI để kích hoạt fallback ScaleRoi,
+            // nhưng không loại nhầm nếu biên Sub-ROI trùng sát mép ảnh gốc.
+            var innerSubRoi = new OpenCvSharp.Rect(200, 150, 500, 220);
+            Assert.True(AlprPipelineEngine.IsBoxClippedInSubRoi(new OpenCvSharp.Rect(0, 40, 80, 40), innerSubRoi, 1280, 720));
+            Assert.True(AlprPipelineEngine.IsBoxClippedInSubRoi(new OpenCvSharp.Rect(100, 1, 90, 40), innerSubRoi, 1280, 720));
+            Assert.True(AlprPipelineEngine.IsBoxClippedInSubRoi(new OpenCvSharp.Rect(425, 60, 74, 40), innerSubRoi, 1280, 720));
+            Assert.False(AlprPipelineEngine.IsBoxClippedInSubRoi(new OpenCvSharp.Rect(120, 60, 110, 45), innerSubRoi, 1280, 720));
+
+            var edgeSubRoi = new OpenCvSharp.Rect(0, 150, 400, 220);
+            Assert.False(AlprPipelineEngine.IsBoxClippedInSubRoi(new OpenCvSharp.Rect(1, 60, 90, 40), edgeSubRoi, 1280, 720));
+
+            // 2. Car Sub-ROI chiều cao thấp (< 160 px): Gamma 0.48 vẫn hoạt động tốt & không bị cắt hẹp ngang
+            var shortCar = new AlprWpfApp.Models.VehicleDetectionBox
+            {
+                BoundingBox = new OpenCvSharp.Rect(300, 220, 320, 180),
+                Confidence = 0.88f,
+                ClassId = 2,
+                Label = "Car"
+            };
+            var shortCarRoi = AlprPipelineEngine.ComputeVehicleGuidedPlateRoi(shortCar, 1280, 720);
+            Assert.True(shortCarRoi.Height < 160); // ~123 px
+            Assert.True(shortCarRoi.Width > shortCar.BoundingBox.Width); // X: -4%..104%
+
+            // 3. Biển trắng phản quang ban đêm có tương phản rõ rệt + lề tối 10% ngang: TrimDarkShadowMargins không được cắt phạm mép chữ
+            using (var reflectiveNight = new Mat(52, 180, MatType.CV_8UC3, new Scalar(20, 20, 20)))
+            {
+                // Thân biển trắng sáng ở giữa (x: 16..164, y: 6..46), mép phải hơi dịu sáng (90) chứa ký tự '8' cuối
+                Cv2.Rectangle(reflectiveNight, new OpenCvSharp.Rect(16, 6, 148, 40), new Scalar(235, 235, 235), -1);
+                Cv2.Rectangle(reflectiveNight, new OpenCvSharp.Rect(142, 6, 22, 40), new Scalar(95, 95, 95), -1);
+                Cv2.PutText(reflectiveNight, "30F-406.88", new OpenCvSharp.Point(18, 36), HersheyFonts.HersheySimplex, 0.78, new Scalar(15, 15, 15), 2);
+                using var trimmed = AlprPipelineEngine.TrimDarkShadowMargins(reflectiveNight);
+                // Chiều rộng thân biển thật là ~148 px; phải giữ nguyên toàn bộ vùng chữ (bao gồm phần mép dịu sáng bên phải)
+                Assert.True(trimmed.Cols >= 148, $"Trim cắt phạm vào mép biển trắng phản quang: {trimmed.Cols}/180");
+            }
+
+            // 4. Kiểm thử thực tế Gamma 0.48 trên ảnh xe con tối (Height < 160 px nếu nhúng vào khung 1280x720)
+            string baseDir = AppDomain.CurrentDomain.BaseDirectory;
+            string yoloPath = Path.Combine(baseDir, "Models", "yolov8_plate.onnx");
+            string parseqPath = Path.Combine(baseDir, "Models", "parseq.onnx");
+            string vehiclePath = Path.Combine(baseDir, "Models", "yolo_vehicle.onnx");
+            if (!File.Exists(yoloPath)) yoloPath = Path.GetFullPath(Path.Combine(baseDir, "..", "..", "..", "..", "models", "yolov8_plate.onnx"));
+            if (!File.Exists(parseqPath)) parseqPath = Path.GetFullPath(Path.Combine(baseDir, "..", "..", "..", "..", "models", "parseq.onnx"));
+            if (!File.Exists(vehiclePath)) vehiclePath = Path.GetFullPath(Path.Combine(baseDir, "..", "..", "..", "..", "models", "yolo_vehicle.onnx"));
+
+            string carSample = Path.GetFullPath(Path.Combine(baseDir, "..", "..", "..", "..", "Samples", "sample_car_white.png"));
+            if (File.Exists(carSample) && File.Exists(yoloPath) && File.Exists(parseqPath) && File.Exists(vehiclePath))
+            {
+                using var plateSrc = Cv2.ImRead(carSample);
+                using var darkFrame = new Mat(720, 1280, MatType.CV_8UC3, new Scalar(12, 12, 12));
+                // Mô phỏng xe con nhỏ nằm lệch nhẹ trong ScaleRoi, biển sáng yếu như ban đêm
+                using var carBody = new Mat(180, 320, MatType.CV_8UC3, new Scalar(25, 25, 28));
+                using var resizedPlate = new Mat();
+                Cv2.Resize(plateSrc, resizedPlate, new OpenCvSharp.Size(120, 36));
+                using var plateDst = new Mat(carBody, new OpenCvSharp.Rect(20, 75, 120, 36));
+                resizedPlate.CopyTo(plateDst);
+                using var darkCar = new Mat();
+                carBody.ConvertTo(darkCar, -1, 0.35, 0);
+                using var frameDst = new Mat(darkFrame, new OpenCvSharp.Rect(420, 260, 320, 180));
+                darkCar.CopyTo(frameDst);
+
+                using var engine = new AlprPipelineEngine(yoloPath, parseqPath, vehiclePath);
+                var res = engine.ProcessFrame(darkFrame);
+                _output.WriteLine($"[Dark Short Car] Success={res.IsSuccess}, Plate={res.PlateNumber}, RawConf={res.RawConfidence:F3}, Ms={res.TotalProcessingMs:F1}");
+                // Xác nhận Gamma 0.48 hoạt động ổn định trên khung xe tối chiều cao thấp (< 160 px)
+                using var gammaCar = AlprPipelineEngine.ApplyGammaCorrectionAndUpscale(darkCar, 0.48f, 2);
+                Assert.Equal(640, gammaCar.Cols);
+                Assert.Equal(360, gammaCar.Rows);
+                Cv2.MeanStdDev(darkCar, out Scalar meanBefore, out _);
+                Cv2.MeanStdDev(gammaCar, out Scalar meanAfter, out _);
+                Assert.True(meanAfter.Val0 > meanBefore.Val0 * 1.8);
             }
         }
 
