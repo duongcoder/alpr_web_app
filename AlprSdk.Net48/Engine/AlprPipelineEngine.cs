@@ -82,6 +82,12 @@ namespace AlprSdk.Engine
             OpenCvSharp.Rect? activeSubRoi = null;
             var candidates = new List<(OpenCvSharp.Rect Box, float Score)>();
             var gammaBoxes = new List<PlateDetectionBox>();
+            var severeRescueBoxes = new List<PlateDetectionBox>();
+            Mat? severeRescueMat = null;
+            OpenCvSharp.Rect severeRescueRoi = default;
+            int severeRescueScale = 1;
+            try
+            {
             if (isSmallDirectPlate)
             {
                 candidates.Add((new OpenCvSharp.Rect(0, 0, imgWidth, imgHeight), 0.95f));
@@ -148,13 +154,19 @@ namespace AlprSdk.Engine
                             if (isCar)
                             {
                                 // Với Car: khi lượt quét gốc trên vehiclePlateRoi không ra box hợp lệ (>= 0.15f),
-                                // cứu hộ Gamma 0.48 + upscale 2x trực tiếp trên TOÀN BỘ vehiclePlateRoi (không chặn Height >= 160, không thu hẹp vào lõi giữa).
+                                // kiểm tra độ sáng subRoiP90: nếu tối sâu (< 75) dùng Auto-Gain (<= 4.0x) + Gamma 0.65;
+                                // ngược lại giữ nguyên Gamma 0.48 trực tiếp trên TOÀN BỘ vehiclePlateRoi.
                                 if (!allDetectedBoxes.Any(b => b.Confidence >= 0.15f))
                                 {
                                     int carUpscale = (vehiclePlateRoi.Width <= 640 && vehiclePlateRoi.Height <= 360) ? 2 : 1;
-                                    using var gammaCarMat = ApplyGammaCorrectionAndUpscale(vehSubMat, 0.48f, carUpscale);
-                                    var gammaCarDetections = _yoloDetector.Detect(gammaCarMat, Math.Max(yoloConfThreshold, 0.16f));
+                                    ComputeGrayscalePercentiles(vehSubMat, out _, out byte carSubP90, out _);
+                                    bool useSevereCarRescue = carSubP90 < 75;
+                                    using var rescueCarMat = useSevereCarRescue
+                                        ? ApplyAutoGainGammaAndUpscale(vehSubMat, 4.0, 0.65, carUpscale)
+                                        : ApplyGammaCorrectionAndUpscale(vehSubMat, 0.48f, carUpscale);
+                                    var gammaCarDetections = _yoloDetector.Detect(rescueCarMat, Math.Max(yoloConfThreshold, 0.16f));
 
+                                    int addedCarSevere = 0;
                                     foreach (var det in gammaCarDetections)
                                     {
                                         var unscaledLocal = carUpscale > 1
@@ -187,6 +199,19 @@ namespace AlprSdk.Engine
                                         };
                                         allDetectedBoxes.Add(plateBox);
                                         gammaBoxes.Add(plateBox);
+                                        if (useSevereCarRescue)
+                                        {
+                                            severeRescueBoxes.Add(plateBox);
+                                            addedCarSevere++;
+                                        }
+                                    }
+
+                                    if (useSevereCarRescue && addedCarSevere > 0)
+                                    {
+                                        severeRescueMat?.Dispose();
+                                        severeRescueMat = rescueCarMat.Clone();
+                                        severeRescueRoi = vehiclePlateRoi;
+                                        severeRescueScale = carUpscale;
                                     }
                                 }
                             }
@@ -205,10 +230,15 @@ namespace AlprSdk.Engine
                                     {
                                         int coreUpscale = (coreRoi.Width <= 420 && coreRoi.Height <= 280) ? 2 : 1;
                                         using var coreMat = new Mat(inputFrame, coreRoi);
-                                        using var gamma2xMat = ApplyGammaCorrectionAndUpscale(coreMat, 0.48f, coreUpscale);
-                                        var gammaDetections = _yoloDetector.Detect(gamma2xMat, Math.Max(yoloConfThreshold, 0.16f));
+                                        ComputeGrayscalePercentiles(coreMat, out _, out byte coreSubP90, out _);
+                                        bool useSevereCoreRescue = isHeavyVehicle && coreSubP90 < 75;
+                                        using var rescueCoreMat = useSevereCoreRescue
+                                            ? ApplyAutoGainGammaAndUpscale(coreMat, 4.0, 0.65, coreUpscale)
+                                            : ApplyGammaCorrectionAndUpscale(coreMat, 0.48f, coreUpscale);
+                                        var gammaDetections = _yoloDetector.Detect(rescueCoreMat, Math.Max(yoloConfThreshold, 0.16f));
 
                                         int addedFromGamma = 0;
+                                        int addedCoreSevere = 0;
                                         foreach (var det in gammaDetections)
                                         {
                                             var unscaledLocal = coreUpscale > 1
@@ -242,11 +272,23 @@ namespace AlprSdk.Engine
                                             allDetectedBoxes.Add(plateBox);
                                             gammaBoxes.Add(plateBox);
                                             addedFromGamma++;
+                                            if (useSevereCoreRescue)
+                                            {
+                                                severeRescueBoxes.Add(plateBox);
+                                                addedCoreSevere++;
+                                            }
                                         }
 
                                         if (addedFromGamma > 0)
                                         {
                                             activeSubRoi = coreRoi;
+                                            if (useSevereCoreRescue && addedCoreSevere > 0)
+                                            {
+                                                severeRescueMat?.Dispose();
+                                                severeRescueMat = rescueCoreMat.Clone();
+                                                severeRescueRoi = coreRoi;
+                                                severeRescueScale = coreUpscale;
+                                            }
                                         }
                                         else if (allDetectedBoxes.Count == 0)
                                         {
@@ -386,9 +428,22 @@ namespace AlprSdk.Engine
                 int h = Math.Min(imgHeight - y, (int)box.Height + padY * 2);
 
                 VehicleTypeHint vehicleHint = ComputeVehicleTypeHint(targetVehicle, box);
-                bool fromGammaPass = gammaBoxes.Any(g => ComputeIoU(g.BoundingBox, box) > 0.30f);
+                bool fromSevereRescue = severeRescueMat != null && severeRescueBoxes.Any(sb => ComputeIoU(sb.BoundingBox, box) > 0.30f);
 
-                using var origCrop = new Mat(inputFrame, new OpenCvSharp.Rect(x, y, w, h));
+                Mat origCrop;
+                if (fromSevereRescue && severeRescueMat != null)
+                {
+                    int sx = MathExtensions.Clamp((x - severeRescueRoi.X) * severeRescueScale, 0, Math.Max(0, severeRescueMat.Cols - 1));
+                    int sy = MathExtensions.Clamp((y - severeRescueRoi.Y) * severeRescueScale, 0, Math.Max(0, severeRescueMat.Rows - 1));
+                    int sw = MathExtensions.Clamp(w * severeRescueScale, 1, Math.Max(1, severeRescueMat.Cols - sx));
+                    int sh = MathExtensions.Clamp(h * severeRescueScale, 1, Math.Max(1, severeRescueMat.Rows - sy));
+                    origCrop = new Mat(severeRescueMat, new OpenCvSharp.Rect(sx, sy, sw, sh));
+                }
+                else
+                {
+                    origCrop = new Mat(inputFrame, new OpenCvSharp.Rect(x, y, w, h));
+                }
+                using var origCropScope = origCrop;
                 using var trimmedCandidate = EnableTrimDarkShadowMargins ? TrimDarkShadowMargins(origCrop) : origCrop.Clone();
 
                 int trimmedDx = origCrop.Cols - trimmedCandidate.Cols;
@@ -484,8 +539,39 @@ namespace AlprSdk.Engine
                     continue;
                 }
 
-                // Chỉ đối chiếu bản crop Gamma 0.48 khi kết quả hiện tại chưa hợp lệ hoặc độ tin cậy < 0.84f
-                if (!isValidPlate || ocrConf < 0.84f)
+                // Cứu hộ kéo giãn tương phản động (Percentile Stretch P02..P98 max 4.5x + LAB CLAHE 2.5, 4x4)
+                // CHỈ kích hoạt khi OCR đầu chưa hợp lệ TCVN hoặc RawConf < 0.70f VÀ 2 < cropP90 < 90.
+                bool usedEnhancedWorkingCrop = false;
+                Mat? lowLightEnhancedCrop = null;
+                try
+                {
+                    if (!isValidPlate || ocrConf < 0.70f)
+                    {
+                        ComputeGrayscalePercentiles(workingCrop, out _, out byte cropP90, out _);
+                        if (cropP90 > 2 && cropP90 < 90)
+                        {
+                            lowLightEnhancedCrop?.Dispose();
+                        lowLightEnhancedCrop = EnhanceSevereLowLightPlateCrop(workingCrop);
+                            var (enhLines, enhConf) = _parseqRecognizer.RecognizePlateLines(lowLightEnhancedCrop, vehicleHint);
+                            if (!ContainsSignboardBlacklist(enhLines))
+                            {
+                                string enhClean = PlatePostProcessor.ProcessRawTextsToCleanPlate(enhLines, vehicleHint);
+                                bool enhValid = PlatePostProcessor.IsValidVietnamesePlate(enhClean, string.Join(" ", enhLines), vehicleHint);
+                                if (enhConf >= 0.55f && ((enhValid && !isValidPlate) || (enhValid == isValidPlate && enhConf > ocrConf + 0.01f)))
+                                {
+                                    workingCrop = lowLightEnhancedCrop;
+                                    rawLines = enhLines;
+                                    ocrConf = enhConf;
+                                    cleanPlate = enhClean;
+                                    isValidPlate = enhValid;
+                                    usedEnhancedWorkingCrop = true;
+                                }
+                            }
+                        }
+                    }
+
+                    // Chỉ đối chiếu bản crop Gamma 0.48 khi chưa cứu hộ low-light thành công và chưa hợp lệ hoặc độ tin cậy < 0.84f
+                    if (!usedEnhancedWorkingCrop && (!isValidPlate || ocrConf < 0.84f))
                 {
                     int scaleFactor = (workingCrop.Cols < 120 || workingCrop.Rows < 60) ? 2 : 1;
                     using var gammaCrop = ApplyGammaCorrectionAndUpscale(workingCrop, 0.48f, scaleFactor);
@@ -538,8 +624,41 @@ namespace AlprSdk.Engine
                     }
                 }
 
-                // Bộ lọc đa tín hiệu loại bỏ tấm chắn bùn cao su / vùng gầm tối phi biển số & kết quả quá mờ
-                if (!isValidPlate || cleanPlate == "TOEO" || IsLowQualityMudguardOrNoiseRegion(workingCrop, candidate.Score, ocrConf, rawLines, cleanPlate))
+                // Bộ lọc đa tín hiệu loại bỏ tấm chắn bùn cao su / vùng gầm tối phi biển số & kết quả quá mờ.
+                // Riêng biển số thật rất tối (2 < P90 < 90) dù OCR đầu >= 0.70f nhưng bị lọc do tương phản thô thấp:
+                // cứu hộ bằng EnhanceSevereLowLightPlateCrop trước khi loại bỏ.
+                bool rejectedAsNoise = !isValidPlate
+                    || cleanPlate == "TOEO"
+                    || IsLowQualityMudguardOrNoiseRegion(workingCrop, candidate.Score, ocrConf, rawLines, cleanPlate);
+                if (rejectedAsNoise && isValidPlate && cleanPlate != "TOEO" && !usedEnhancedWorkingCrop)
+                {
+                    ComputeGrayscalePercentiles(workingCrop, out _, out byte noiseP90, out _);
+                    if (noiseP90 > 2 && noiseP90 < 90)
+                    {
+                        lowLightEnhancedCrop?.Dispose();
+                        lowLightEnhancedCrop = EnhanceSevereLowLightPlateCrop(workingCrop);
+                        var (enhLines, enhConf) = _parseqRecognizer.RecognizePlateLines(lowLightEnhancedCrop, vehicleHint);
+                        if (!ContainsSignboardBlacklist(enhLines))
+                        {
+                            string enhClean = PlatePostProcessor.ProcessRawTextsToCleanPlate(enhLines, vehicleHint);
+                            bool enhValid = PlatePostProcessor.IsValidVietnamesePlate(enhClean, string.Join(" ", enhLines), vehicleHint);
+                            if (enhValid && enhConf >= 0.55f
+                                && enhClean != "TOEO"
+                                && !IsLowQualityMudguardOrNoiseRegion(lowLightEnhancedCrop, candidate.Score, enhConf, enhLines, enhClean))
+                            {
+                                workingCrop = lowLightEnhancedCrop;
+                                rawLines = enhLines;
+                                ocrConf = enhConf;
+                                cleanPlate = enhClean;
+                                isValidPlate = enhValid;
+                                usedEnhancedWorkingCrop = true;
+                                rejectedAsNoise = false;
+                            }
+                        }
+                    }
+                }
+
+                if (rejectedAsNoise)
                 {
                     continue;
                 }
@@ -649,6 +768,11 @@ namespace AlprSdk.Engine
                         break;
                     }
                 }
+                }
+                finally
+                {
+                    lowLightEnhancedCrop?.Dispose();
+                }
             }
 
             parseqSw.Stop();
@@ -688,6 +812,11 @@ namespace AlprSdk.Engine
                 PlateCropMat = resultCropMat,
                 IsValid = isSuccess
             };
+            }
+            finally
+            {
+                severeRescueMat?.Dispose();
+            }
         }
 
         private void RunStandardScaleRoiDetection(
@@ -1519,6 +1648,142 @@ namespace AlprSdk.Engine
                 Array.Copy(curr, prev, s2.Length + 1);
             }
             return prev[s2.Length];
+        }
+
+        /// <summary>
+        /// Tính nhanh các phân vị độ sáng xám P02, P90, P98 bằng histogram 256 mức O(W×H).
+        /// </summary>
+        public static void ComputeGrayscalePercentiles(Mat src, out byte p02, out byte p90, out byte p98)
+        {
+            p02 = 0;
+            p90 = 0;
+            p98 = 0;
+            if (src == null || src.IsDisposed || src.Empty())
+                return;
+
+            using var gray = new Mat();
+            if (src.Channels() == 1)
+                src.CopyTo(gray);
+            else
+                Cv2.CvtColor(src, gray, ColorConversionCodes.BGR2GRAY);
+
+            int[] hist = new int[256];
+            int total = 0;
+            unsafe
+            {
+                if (gray.IsContinuous())
+                {
+                    byte* ptr = gray.DataPointer;
+                    total = gray.Rows * gray.Cols;
+                    for (int i = 0; i < total; i++) hist[ptr[i]]++;
+                }
+                else
+                {
+                    gray.GetArray(out byte[] data);
+                    total = data.Length;
+                    for (int i = 0; i < total; i++) hist[data[i]]++;
+                }
+            }
+
+            if (total == 0)
+                return;
+
+            int t02 = (int)Math.Round((total - 1) * 0.02);
+            int t90 = (int)Math.Round((total - 1) * 0.90);
+            int t98 = (int)Math.Round((total - 1) * 0.98);
+            int cum = 0;
+            bool got02 = false;
+            bool got90 = false;
+            for (int v = 0; v < 256; v++)
+            {
+                cum += hist[v];
+                if (!got02 && cum >= t02) { p02 = (byte)v; got02 = true; }
+                if (!got90 && cum >= t90) { p90 = (byte)v; got90 = true; }
+                if (cum >= t98) { p98 = (byte)v; break; }
+            }
+        }
+
+        /// <summary>
+        /// Cứu hộ kéo giãn tương phản động (Percentile Stretch P02..P98 giới hạn gain <= 4.5x qua LUT 256)
+        /// kết hợp LAB CLAHE nhẹ (clipLimit: 2.5, tileGridSize: 4x4) cho crop biển số tối sâu (P90 < 90).
+        /// </summary>
+        public static Mat EnhanceSevereLowLightPlateCrop(Mat bgrCrop)
+        {
+            if (bgrCrop == null || bgrCrop.IsDisposed || bgrCrop.Empty())
+                return bgrCrop?.Clone() ?? new Mat();
+
+            ComputeGrayscalePercentiles(bgrCrop, out byte p02, out _, out byte p98);
+            if (p98 <= p02 + 2)
+            {
+                using var g = new Mat();
+                if (bgrCrop.Channels() == 1)
+                    bgrCrop.CopyTo(g);
+                else
+                    Cv2.CvtColor(bgrCrop, g, ColorConversionCodes.BGR2GRAY);
+                Cv2.MinMaxLoc(g, out double minV, out double maxV);
+                p02 = (byte)MathExtensions.Clamp((int)Math.Round(minV), 0, 255);
+                p98 = (byte)MathExtensions.Clamp((int)Math.Round(maxV), 0, 255);
+            }
+
+            double scale = Math.Min(4.5, 255.0 / Math.Max(8.0, p98 - p02));
+            byte[] lutBytes = new byte[256];
+            for (int i = 0; i < 256; i++)
+            {
+                lutBytes[i] = (byte)MathExtensions.Clamp(Math.Round((i - p02) * scale), 0, 255);
+            }
+
+            using var lutMat = new Mat(1, 256, MatType.CV_8UC1);
+            System.Runtime.InteropServices.Marshal.Copy(lutBytes, 0, lutMat.Data, 256);
+
+            using var stretched = new Mat();
+            Cv2.LUT(bgrCrop, lutMat, stretched);
+
+            return ApplyLabClahe(stretched, 2.5, 4);
+        }
+
+        /// <summary>
+        /// Tăng cường vùng Sub-ROI tối sâu (subRoiP90 < 75) bằng LUT gộp Auto-Gain (P02..P98, gain <= 4.0x) + Gamma 0.65,
+        /// kết hợp upscale nội suy Cubic có điều kiện.
+        /// </summary>
+        public static Mat ApplyAutoGainGammaAndUpscale(Mat src, double maxGain = 4.0, double gamma = 0.65, int upscaleFactor = 2)
+        {
+            if (src == null || src.IsDisposed || src.Empty())
+                return src?.Clone() ?? new Mat();
+
+            ComputeGrayscalePercentiles(src, out byte p02, out _, out byte p98);
+            if (p98 <= p02 + 2)
+            {
+                using var g = new Mat();
+                if (src.Channels() == 1)
+                    src.CopyTo(g);
+                else
+                    Cv2.CvtColor(src, g, ColorConversionCodes.BGR2GRAY);
+                Cv2.MinMaxLoc(g, out double minV, out double maxV);
+                p02 = (byte)MathExtensions.Clamp((int)Math.Round(minV), 0, 255);
+                p98 = (byte)MathExtensions.Clamp((int)Math.Round(maxV), 0, 255);
+            }
+
+            double scale = Math.Min(maxGain, 255.0 / Math.Max(8.0, p98 - p02));
+            byte[] lutBytes = new byte[256];
+            for (int i = 0; i < 256; i++)
+            {
+                double norm = MathExtensions.Clamp(((i - p02) * scale) / 255.0, 0.0, 1.0);
+                lutBytes[i] = (byte)MathExtensions.Clamp(Math.Round(Math.Pow(norm, gamma) * 255.0), 0, 255);
+            }
+
+            using var lutMat = new Mat(1, 256, MatType.CV_8UC1);
+            System.Runtime.InteropServices.Marshal.Copy(lutBytes, 0, lutMat.Data, 256);
+
+            var enhanced = new Mat();
+            Cv2.LUT(src, lutMat, enhanced);
+
+            if (upscaleFactor <= 1)
+                return enhanced;
+
+            var upscaled = new Mat();
+            Cv2.Resize(enhanced, upscaled, new OpenCvSharp.Size(enhanced.Cols * upscaleFactor, enhanced.Rows * upscaleFactor), 0, 0, InterpolationFlags.Cubic);
+            enhanced.Dispose();
+            return upscaled;
         }
 
         private static byte[] BuildGammaLutBytes(double gamma)

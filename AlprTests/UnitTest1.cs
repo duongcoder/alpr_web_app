@@ -3814,5 +3814,86 @@ namespace AlprTests
             }
         }
 
+        [Fact]
+        public void TestSevereLowLightRescue_PercentileStretchAndAutoGain()
+        {
+            string baseDir = AppDomain.CurrentDomain.BaseDirectory;
+            string yoloPath = Path.Combine(baseDir, "Models", "yolov8_plate.onnx");
+            string parseqPath = Path.Combine(baseDir, "Models", "parseq.onnx");
+            string vehiclePath = Path.Combine(baseDir, "Models", "yolo_vehicle.onnx");
+            if (!File.Exists(yoloPath)) yoloPath = Path.GetFullPath(Path.Combine(baseDir, "..", "..", "..", "..", "models", "yolov8_plate.onnx"));
+            if (!File.Exists(parseqPath)) parseqPath = Path.GetFullPath(Path.Combine(baseDir, "..", "..", "..", "..", "models", "parseq.onnx"));
+            if (!File.Exists(vehiclePath)) vehiclePath = Path.GetFullPath(Path.Combine(baseDir, "..", "..", "..", "..", "models", "yolo_vehicle.onnx"));
+
+            using var engine = new AlprPipelineEngine(yoloPath, parseqPath, vehiclePath);
+
+            // 1. Ảnh nền tối trống (P90 <= 2) -> không kích hoạt cứu hộ vô nghĩa và trả rỗng an toàn
+            using (var pitchBlack = new Mat(720, 1280, MatType.CV_8UC3, new Scalar(1, 1, 1)))
+            {
+                AlprPipelineEngine.ComputeGrayscalePercentiles(pitchBlack, out _, out byte blackP90, out _);
+                Assert.True(blackP90 <= 2);
+                var blackRes = engine.ProcessFrame(pitchBlack);
+                Assert.False(blackRes.IsSuccess);
+            }
+
+            // 2. Ảnh biển sáng (P90 >= 90) -> không rơi vào điều kiện P90 < 90
+            string carSample = Path.GetFullPath(Path.Combine(baseDir, "..", "..", "..", "..", "Samples", "sample_car_white.png"));
+            Assert.True(File.Exists(carSample));
+            using var brightPlate = Cv2.ImRead(carSample);
+            AlprPipelineEngine.ComputeGrayscalePercentiles(brightPlate, out _, out byte brightP90, out _);
+            Assert.True(brightP90 >= 90, $"Kỳ vọng biển sáng P90 >= 90, thực tế={brightP90}");
+
+            // 3. Crop biển ô tô tối sâu (P90 ~ 25/255, mô phỏng ca ban đêm 10-30/255):
+            // EnhanceSevereLowLightPlateCrop phải kéo sáng/tương phản (gain <= 4.5x + CLAHE) và khôi phục đúng biển số + "Ô tô".
+            using var veryDarkPlate = new Mat();
+            brightPlate.ConvertTo(veryDarkPlate, -1, 0.11, 0);
+            AlprPipelineEngine.ComputeGrayscalePercentiles(veryDarkPlate, out byte dP02, out byte dP90, out byte dP98);
+            _output.WriteLine($"[Dark Plate] P02={dP02}, P90={dP90}, P98={dP98}, size={veryDarkPlate.Cols}x{veryDarkPlate.Rows}");
+            Assert.InRange(dP90, 3, 89);
+
+            using (var enhanced = AlprPipelineEngine.EnhanceSevereLowLightPlateCrop(veryDarkPlate))
+            {
+                AlprPipelineEngine.ComputeGrayscalePercentiles(enhanced, out _, out byte eP90, out _);
+                Assert.True(eP90 > dP90 * 2, $"EnhanceSevereLowLightPlateCrop chưa kéo sáng đủ: {dP90} -> {eP90}");
+            }
+
+            using (var darkRes = new Mat())
+            {
+                veryDarkPlate.CopyTo(darkRes);
+                var r = engine.ProcessFrame(darkRes);
+                _output.WriteLine($"[Dark Plate E2E] Success={r.IsSuccess}, Plate={r.PlateNumber}, Veh={r.VehicleType}, RawConf={r.RawConfidence:F3}, Disp={r.DetectionConfidence:F1}%, Ms={r.TotalProcessingMs:F1}");
+                Assert.True(r.IsSuccess);
+                Assert.Equal("30A-123.45", r.PlateNumber);
+                Assert.Equal("Ô tô", r.VehicleType);
+            }
+
+            // 4. Kiểm tra ApplyAutoGainGammaAndUpscale cho nhánh Sub-ROI tối sâu (subRoiP90 < 75, gain <= 4.0x, Gamma 0.65, upscale 2x)
+            using (var autoGained = AlprPipelineEngine.ApplyAutoGainGammaAndUpscale(veryDarkPlate, 4.0, 0.65, 2))
+            {
+                Assert.Equal(veryDarkPlate.Cols * 2, autoGained.Cols);
+                Assert.Equal(veryDarkPlate.Rows * 2, autoGained.Rows);
+                AlprPipelineEngine.ComputeGrayscalePercentiles(autoGained, out _, out byte gP90, out _);
+                _output.WriteLine($"[AutoGain+Gamma0.65 2x] P90: {dP90} -> {gP90}");
+                Assert.True(gP90 > 80);
+            }
+
+            // 5. Biển tối có chữ 30L-421.54 tổng hợp (~25/255) -> kiểm tra EnhanceSevereLowLightPlateCrop không bị chặn bởi gain cap
+            using (var synthDark = new Mat(64, 240, MatType.CV_8UC3, new Scalar(2, 2, 2)))
+            {
+                Cv2.Rectangle(synthDark, new OpenCvSharp.Rect(10, 8, 220, 48), new Scalar(26, 26, 26), -1);
+                Cv2.PutText(synthDark, "30L-421.54", new OpenCvSharp.Point(18, 43), HersheyFonts.HersheySimplex, 1.05, new Scalar(4, 4, 4), 3);
+                AlprPipelineEngine.ComputeGrayscalePercentiles(synthDark, out _, out byte sP90, out _);
+                Assert.InRange(sP90, 3, 89);
+                using var synthEnh = AlprPipelineEngine.EnhanceSevereLowLightPlateCrop(synthDark);
+                AlprPipelineEngine.ComputeGrayscalePercentiles(synthEnh, out _, out byte seP90, out _);
+                Assert.True(seP90 >= 90);
+                var sr = engine.ProcessFrame(synthDark);
+                _output.WriteLine($"[Synth 30L-421.54 Dark] Success={sr.IsSuccess}, Plate={sr.PlateNumber}, Veh={sr.VehicleType}, RawConf={sr.RawConfidence:F3}, Ms={sr.TotalProcessingMs:F1}");
+                Assert.True(sr.IsSuccess);
+                Assert.Equal("30L-421.54", sr.PlateNumber);
+                Assert.Equal("Ô tô", sr.VehicleType);
+            }
+        }
+
     }
 }
