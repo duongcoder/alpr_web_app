@@ -77,13 +77,14 @@ Trong ứng dụng WinForms / WPF / Console của bạn:
 - Vehicle_type: string ("Ô tô", "Xe tải", "Xe máy")
 - Plate_color: string ("Trắng", "Vàng", "Xanh", "Đỏ")
 - Confidence: float (Độ tin cậy OCR trung thực 0.0 - 99.5% từ RawConfidence * 100, không ép sàn 90%)
+- RawConfidence: float (Độ tin cậy OCR thô thực tế từ PARSeq 0.0 - 1.0, không kẹp trần 0.995)
 - Latency_ms: double (Độ trễ toàn trình AI, ms)
 - Is_valid: bool (Cờ hợp lệ theo quy chuẩn đăng kiểm VN)
 
 6. LƯU Ý KHI TRIỂN KHAI VẬN HÀNH 24/7 TẠI TRẠM CÂN
 --------------------------------------------------
 - Sao chép toàn bộ file trong thư mục `Bin/` và đủ 3 model trong `Models/` (`yolov8_plate.onnx`, `yolo_vehicle.onnx`, `parseq.onnx`) vào thư mục Release của trạm cân.
-- Thuộc tính tùy chọn mới: `EnableVehicleGuidedRoi` (mặc định `true`), `RawConfidence` và `VehicleTypeHint` (chữ ký `get_plate`/`GetPlate`/`pr_plate` không thay đổi).
+- Thuộc tính tùy chọn mới: `EnableVehicleGuidedRoi` (mặc định `true`), `pr_plate.RawConfidence` (0.0 - 1.0, không kẹp trần 0.995), và `VehicleTypeHint` (chữ ký `get_plate`/`GetPlate`/`pr_plate` không thay đổi).
 - LƯU Ý ĐỐI TÁC: `Confidence` (`DetectionConfidence`) hiện phản ánh trung thực `RawConfidence * 100` (0.0-99.5%), KHÔNG còn ép sàn 90.0%. Hệ thống đang lọc cứng `Confidence >= 90` nên hạ ngưỡng xuống khoảng 75-85% tùy bài toán.
 - Thư viện đã được khóa đồng bộ đa luồng (Thread-Safe Lock), hỗ trợ gọi đồng thời
   từ nhiều camera (camera trước, camera sau, camera biển phụ).

@@ -43,9 +43,14 @@ namespace AlprSdk.Models
         public string Plate_color { get; set; } = "Trắng";
 
         /// <summary>
-        /// Độ tin cậy nhận diện OCR (0.0 - 100.0%)
+        /// Độ tin cậy nhận diện OCR (0.0 - 99.5%, trung thực từ RawConfidence * 100, không ép sàn 90%)
         /// </summary>
         public float Confidence { get; set; }
+
+        /// <summary>
+        /// Độ tin cậy OCR thô thực tế từ engine PARSeq (0.0 - 1.0, không kẹp trần 0.995)
+        /// </summary>
+        public float RawConfidence { get; set; }
 
         /// <summary>
         /// Tổng độ trễ suy luận toàn trình (ms)

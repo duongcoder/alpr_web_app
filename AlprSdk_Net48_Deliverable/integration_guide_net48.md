@@ -162,13 +162,14 @@ pr_plate res4 = _detector.get_plate(mat);
 | `Vehicle_type` | `string` | Phân loại xe: `"Ô tô"`, `"Xe tải"`, `"Xe máy"` |
 | `Plate_color` | `string` | Màu biển số theo HSV: `"Trắng"`, `"Vàng"`, `"Xanh"`, `"Đỏ"` |
 | `Confidence` | `float` | Độ tin cậy OCR trung thực (`DetectionConfidence = Math.Round(RawConfidence * 100, 1)`, thang `0.0 - 99.5%`, không ép sàn `90.0%`) |
+| `RawConfidence` | `float` | Độ tin cậy OCR thô thực tế từ PARSeq (`0.0 - 1.0`, không kẹp trần `0.995`) |
 | `Latency_ms` | `double` | Tổng thời gian suy luận toàn trình AI (ms) |
 | `Is_valid` | `bool` | Cờ hợp lệ quy chuẩn đăng kiểm và biển số xe Việt Nam |
 
 > [!IMPORTANT]
 > **Lưu ý quan trọng khi nâng cấp từ phiên bản cũ (.NET Framework 4.8 x64):**
 > - **Bổ sung model thứ 3 (`Models\yolo_vehicle.onnx`):** Đặt cùng thư mục `yolov8_plate.onnx` và `parseq.onnx` (đã tương thích sẵn `Microsoft.ML.OnnxRuntime` 1.18 opset 14). Nếu thiếu file này, SDK tự fallback về luồng quét chuẩn.
-> - **Thuộc tính tùy chọn mới (không đổi chữ ký `get_plate`/`GetPlate`/`pr_plate`):** `detector.EnableVehicleGuidedRoi` (mặc định `true`), kết hợp nội bộ `RawConfidence` và `VehicleTypeHint` (`Unknown`, `CarOrTruck`, `Motorcycle`).
+> - **Thuộc tính tùy chọn mới (không đổi chữ ký `get_plate`/`GetPlate`/`pr_plate`):** `detector.EnableVehicleGuidedRoi` (mặc định `true`), `pr_plate.RawConfidence` (`0.0f..1.0f`, không kẹp trần `0.995`), và enum nội bộ `VehicleTypeHint` (`Unknown`, `CarOrTruck`, `Motorcycle`).
 > - **Ngưỡng lọc `Confidence`:** `pr_plate.Confidence` (`DetectionConfidence`) hiện phản ánh trung thực `RawConfidence * 100` (`0.0–99.5%`), **không còn ép sàn `90.0%`**. Nếu phần mềm trạm cân đang lọc cứng `Confidence >= 90`, hãy hạ ngưỡng xuống khoảng **`75–85%`** để tránh bỏ sót các ca biển tối gầm hoặc góc nghiêng hợp lệ.
 
 ---

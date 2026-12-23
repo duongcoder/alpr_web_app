@@ -96,7 +96,8 @@ namespace AlprSdkDemo
             Console.WriteLine($"   * Biển số thô dạng liền: {result.Raw_plate_text}");
             Console.WriteLine($"   * Loại phương tiện     : {result.Vehicle_type}");
             Console.WriteLine($"   * Màu biển số          : {result.Plate_color}");
-            Console.WriteLine($"   * Độ tin cậy (DetectionConfidence): {result.Confidence:F1}% (RawConfidence ~ {result.Confidence / 100.0f:F3})");
+            Console.WriteLine($"   * DetectionConfidence  : {result.Confidence:F1}%");
+            Console.WriteLine($"   * RawConfidence        : {result.RawConfidence:F3}");
             Console.WriteLine($"   * Thời gian xử lý      : {result.Latency_ms:F1} ms");
             Console.WriteLine($"   * Trạng thái hợp lệ    : {(result.Is_valid ? "HỢP LỆ THEO TCVN" : "CẦN KIỂM TRA")}");
         }

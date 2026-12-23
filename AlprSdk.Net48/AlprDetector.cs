@@ -239,6 +239,7 @@ namespace AlprSdk
                     Vehicle_type = "Không xác định",
                     Plate_color = "Không xác định",
                     Confidence = 0f,
+                    RawConfidence = 0f,
                     Latency_ms = 0,
                     Is_valid = false
                 };
@@ -290,6 +291,7 @@ namespace AlprSdk
                     Vehicle_type = result.VehicleType,
                     Plate_color = result.PlateColor,
                     Confidence = result.DetectionConfidence,
+                    RawConfidence = result.RawConfidence,
                     Latency_ms = result.TotalProcessingMs,
                     Is_valid = isValid
                 };

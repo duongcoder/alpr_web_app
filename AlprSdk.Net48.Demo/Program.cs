@@ -76,7 +76,7 @@ namespace AlprSdk.Net48.Demo
             Console.WriteLine($" * Loại xe             : {result.Vehicle_type}");
             Console.WriteLine($" * Màu biển            : {result.Plate_color}");
             Console.WriteLine($" * DetectionConfidence : {result.Confidence:F1}%");
-            Console.WriteLine($" * RawConfidence (~)   : {result.Confidence / 100.0f:F3}");
+            Console.WriteLine($" * RawConfidence       : {result.RawConfidence:F3}");
             Console.WriteLine($" * Latency ms          : {result.Latency_ms:F1} ms");
             Console.WriteLine($" * Hợp lệ TCVN         : {result.Is_valid}");
         }

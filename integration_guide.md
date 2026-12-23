@@ -82,13 +82,14 @@ Lớp kết quả trả về `pr_plate` tuân thủ chính xác đặc tả tíc
 | `Vehicle_type` | `string` | Phân loại xe: `"Ô tô"`, `"Xe tải"`, `"Xe máy"` |
 | `Plate_color` | `string` | Màu biển số theo HSV: `"Trắng"`, `"Vàng"`, `"Xanh"`, `"Đỏ"` |
 | `Confidence` | `float` | Độ tin cậy OCR trung thực (`DetectionConfidence = Math.Round(RawConfidence * 100, 1)`, thang `0.0 - 99.5%`, không ép sàn `90.0%`) |
+| `RawConfidence` | `float` | Độ tin cậy OCR thô thực tế từ PARSeq (`0.0 - 1.0`, không kẹp trần `0.995`) |
 | `Latency_ms` | `double` | Tổng thời gian suy luận toàn trình AI (ms) |
 | `Is_valid` | `bool` | Cờ hợp lệ quy chuẩn đăng kiểm và biển số xe cơ giới Việt Nam |
 
 > [!IMPORTANT]
 > **Lưu ý quan trọng về cấu hình & ngưỡng lọc cho phần mềm trạm cân:**
 > - **Mô hình bổ sung (`Models\yolo_vehicle.onnx`):** Đặt cùng thư mục với `yolov8_plate.onnx` và `parseq.onnx` để kích hoạt kiến trúc **Vehicle-Guided ROI** (tự động bám nửa dưới thân xe tải/ô tô, chống nhiễu chữ sơn trên thùng xe). Nếu chưa có tệp này, SDK vẫn fallback an toàn sang luồng quét chuẩn.
-> - **Thuộc tính tùy chọn mới (không đổi chữ ký `get_plate`/`GetPlate`/`pr_plate`):** `detector.EnableVehicleGuidedRoi` (mặc định `true` trên `AlprDetector` / `AlprPipelineEngine`); lớp engine nội bộ bổ sung `RawConfidence` (`0.0f..1.0f`) và `VehicleTypeHint` (`Unknown`, `CarOrTruck`, `Motorcycle`).
+> - **Thuộc tính tùy chọn mới (không đổi chữ ký `get_plate`/`GetPlate`/`pr_plate`):** `detector.EnableVehicleGuidedRoi` (mặc định `true` trên `AlprDetector` / `AlprPipelineEngine`), `pr_plate.RawConfidence` (`0.0f..1.0f`, không kẹp trần `0.995`), và enum nội bộ `VehicleTypeHint` (`Unknown`, `CarOrTruck`, `Motorcycle`).
 > - **Ngưỡng lọc `Confidence` (`DetectionConfidence`):** SDK **không còn ép sàn hiển thị `90.0%`**. Các hệ thống trạm cân đang lọc cứng `Confidence >= 90` cần cân nhắc hạ ngưỡng lọc xuống khoảng **`75–85%`** (tùy mức độ khắt khe của trạm) để không bỏ sót các biển số tối gầm hoặc góc nghiêng hợp lệ (thực tế thường đạt `82–89%`).
 
 ---

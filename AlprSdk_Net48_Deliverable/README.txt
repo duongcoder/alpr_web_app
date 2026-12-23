@@ -21,7 +21,7 @@ Vào Project Properties của phần mềm cân -> Tab 'Build':
 
 3. TÍNH NĂNG MỚI & LƯU Ý NGƯỠNG LỌC CHO ĐỐI TÁC:
 ------------------------------------------------
-- Thuộc tính tùy chọn mới: `EnableVehicleGuidedRoi` (mặc định `true`), kết hợp nội bộ `RawConfidence` và `VehicleTypeHint`. Chữ ký API public (`get_plate`/`GetPlate`/`pr_plate`) giữ nguyên 100%.
+- Thuộc tính tùy chọn mới: `EnableVehicleGuidedRoi` (mặc định `true`), `pr_plate.RawConfidence` (0.0 - 1.0, không kẹp trần 0.995), và `VehicleTypeHint`. Chữ ký API public (`get_plate`/`GetPlate`/`pr_plate`) giữ nguyên 100%.
 - LƯU Ý QUAN TRỌNG: `Confidence` (`DetectionConfidence`) hiện phản ánh trung thực `RawConfidence * 100` (thang 0.0 - 99.5%), KHÔNG còn ép sàn 90.0%. Các hệ thống trạm cân đang lọc cứng `Confidence >= 90` cần cân nhắc hạ ngưỡng lọc (thường khoảng 75 - 85% tùy bài toán) để không bỏ sót các biển số tối gầm hoặc góc nghiêng hợp lệ.
 
 4. CHẠY THỬ DEMO:
