@@ -779,7 +779,7 @@ namespace AlprWpfApp.Services.AI
 
                 if (ratio > 2.50f)
                 {
-                    var (singleLines, singleConf, singleRaw) = RecognizeSingleLineHypothesis(cropImg, vehicleHint);
+                    var (singleLines, singleConf, singleRaw) = RunSingleLineWithConditionalDeskewAndPerspective(cropImg, vehicleHint);
                     string sClean = PlatePostProcessor.ProcessRawTextsToCleanPlate(singleLines, vehicleHint);
                     bool sValid = PlatePostProcessor.IsValidVietnamesePlate(sClean, singleRaw, vehicleHint);
                     // Khi nới lề ngang (padX = 10%) đẩy biển 2 dòng góc nghiêng ra vùng 2.50f..2.90f,
@@ -801,7 +801,7 @@ namespace AlprWpfApp.Services.AI
 
                 // =========================================================================
                 // VÙNG TỶ LỆ LƯỠNG LỰ [1.55f .. 2.50f]: OCR SONG SONG 2 GIẢ THUYẾT (H1 vs H2)
-                // Chạy nhánh ưu tiên trước theo tỷ lệ khung/loại xe; dừng sớm nếu đạt độ tin cậy áp đảo >= 0.94f.
+                // Chạy nhánh ưu tiên trước theo tỷ lệ khung/loại xe; dừng sớm nếu đạt độ tin cậy áp đảo >= 0.88f.
                 // =========================================================================
                 static bool IsOverwhelmingMatch(
                     List<string> lines,
@@ -848,22 +848,10 @@ namespace AlprWpfApp.Services.AI
                     string h1Clean = PlatePostProcessor.ProcessRawTextsToCleanPlate(h1Lines, vehicleHint);
                     bool h2StrongHint = h2FastConf >= 0.80f
                         && PlatePostProcessor.IsValidVietnamesePlate(h2FastClean, h2FastRaw, vehicleHint);
-                    if (!h2StrongHint && (h1Conf < 0.85f || !PlatePostProcessor.IsValidVietnamesePlate(h1Clean, h1Raw, vehicleHint)))
+                    if (!h2StrongHint)
                     {
-                        using var deskewed = DeskewSquarePlate(cropImg, out bool wasRotated);
-                        if (wasRotated)
-                        {
-                            var (h1dLines, h1dConf, h1dRaw) = RecognizeSingleLineHypothesis(deskewed, vehicleHint);
-                            string h1dClean = PlatePostProcessor.ProcessRawTextsToCleanPlate(h1dLines, vehicleHint);
-                            if (ScoreDualHypothesis(h1dLines, h1dConf, h1dRaw, h1dClean, ratio, vehicleHint, isTwoLineHypothesis: false) >
-                                ScoreDualHypothesis(h1Lines, h1Conf, h1Raw, h1Clean, ratio, vehicleHint, isTwoLineHypothesis: false))
-                            {
-                                h1Lines = h1dLines;
-                                h1Conf = h1dConf;
-                                h1Raw = h1dRaw;
-                                h1Clean = h1dClean;
-                            }
-                        }
+                        (h1Lines, h1Conf, h1Raw) = RefineSingleLineWithDeskewAndPerspective(cropImg, vehicleHint, h1Lines, h1Conf, h1Raw);
+                        h1Clean = PlatePostProcessor.ProcessRawTextsToCleanPlate(h1Lines, vehicleHint);
                     }
 
                     float s1 = ScoreDualHypothesis(h1Lines, h1Conf, h1Raw, h1Clean, ratio, vehicleHint, isTwoLineHypothesis: false);
@@ -878,24 +866,9 @@ namespace AlprWpfApp.Services.AI
                     return (h1LinesFast, h1ConfFast);
                 }
 
-                bool h1ValidFast = PlatePostProcessor.IsValidVietnamesePlate(h1CleanFast, h1RawFast, vehicleHint);
-                if (h1ConfFast < 0.85f || !h1ValidFast)
-                {
-                    using var deskewed = DeskewSquarePlate(cropImg, out bool wasRotated);
-                    if (wasRotated)
-                    {
-                        var (h1dLines, h1dConf, h1dRaw) = RecognizeSingleLineHypothesis(deskewed, vehicleHint);
-                        string h1dClean = PlatePostProcessor.ProcessRawTextsToCleanPlate(h1dLines, vehicleHint);
-                        if (ScoreDualHypothesis(h1dLines, h1dConf, h1dRaw, h1dClean, ratio, vehicleHint, isTwoLineHypothesis: false) >
-                            ScoreDualHypothesis(h1LinesFast, h1ConfFast, h1RawFast, h1CleanFast, ratio, vehicleHint, isTwoLineHypothesis: false))
-                        {
-                            h1LinesFast = h1dLines;
-                            h1ConfFast = h1dConf;
-                            h1RawFast = h1dRaw;
-                            h1CleanFast = h1dClean;
-                        }
-                    }
-                }
+                // Hưởng Conditional Deskew (4.5°..22°) và Perspective Rectification (>= 6° khi conf < 0.93f) cho nhánh H1
+                (h1LinesFast, h1ConfFast, h1RawFast) = RefineSingleLineWithDeskewAndPerspective(cropImg, vehicleHint, h1LinesFast, h1ConfFast, h1RawFast);
+                h1CleanFast = PlatePostProcessor.ProcessRawTextsToCleanPlate(h1LinesFast, vehicleHint);
 
                 var (h2Lines, h2Conf) = RecognizeSquarePlate(cropImg, vehicleHint);
                 string h2Raw = string.Join(" | ", h2Lines);
@@ -918,6 +891,517 @@ namespace AlprWpfApp.Services.AI
             {
                 return (results, 0f);
             }
+        }
+
+        /// <summary>
+        /// Ước lượng góc nghiêng trục dài của biển số 1 dòng trong [-45°, +45°]:
+        /// - Biển thẳng quanh 0°; dốc xuống phải góc dương (+); dốc lên phải góc âm (-).
+        /// - Chuẩn hóa trực tiếp từ cặp đỉnh cạnh dài của RotatedRect.Points() để độc lập với quy ước Angle giữa các bản OpenCV.
+        /// </summary>
+        public static float EstimateSingleLineTiltAngle(Mat bgrCrop)
+        {
+            if (bgrCrop == null || bgrCrop.IsDisposed || bgrCrop.Empty() || bgrCrop.Cols < 32 || bgrCrop.Rows < 16)
+                return 0f;
+
+            try
+            {
+                int w = bgrCrop.Cols;
+                int h = bgrCrop.Rows;
+                double totalArea = (double)w * h;
+
+                using var gray = new Mat();
+                if (bgrCrop.Channels() == 1)
+                    bgrCrop.CopyTo(gray);
+                else
+                    Cv2.CvtColor(bgrCrop, gray, ColorConversionCodes.BGR2GRAY);
+
+                using var enhanced = ApplyClahe(gray, 1.5, new OpenCvSharp.Size(4, 2));
+                using var otsu = new Mat();
+                Cv2.Threshold(enhanced, otsu, 0, 255, ThresholdTypes.Binary | ThresholdTypes.Otsu);
+
+                // Kiểm tra viền ảnh: nếu viền chủ yếu tối (biển sáng nằm trên nền cản xe tối) thì dùng chính mask Binary để bám khung biển.
+                // Ngược lại (crop chặt toàn nền sáng biển số) thì đảo BinaryInv + MorphologyEx Close ngang 15x3 để nối dải ký tự.
+                double borderSum = 0;
+                int borderCnt = 0;
+                for (int x = 0; x < w; x++)
+                {
+                    borderSum += otsu.At<byte>(0, x) + otsu.At<byte>(h - 1, x);
+                    borderCnt += 2;
+                }
+                for (int y = 1; y < h - 1; y++)
+                {
+                    borderSum += otsu.At<byte>(y, 0) + otsu.At<byte>(y, w - 1);
+                    borderCnt += 2;
+                }
+                bool hasDarkOuterBorder = (borderSum / Math.Max(1, borderCnt)) < 127.0;
+
+                using var workMask = new Mat();
+                if (hasDarkOuterBorder)
+                {
+                    using var kPlate = Cv2.GetStructuringElement(MorphShapes.Rect, new OpenCvSharp.Size(7, 3));
+                    Cv2.MorphologyEx(otsu, workMask, MorphTypes.Close, kPlate);
+                }
+                else
+                {
+                    Cv2.BitwiseNot(otsu, workMask);
+                    using var kHoriz = Cv2.GetStructuringElement(MorphShapes.Rect, new OpenCvSharp.Size(15, 3));
+                    Cv2.MorphologyEx(workMask, workMask, MorphTypes.Close, kHoriz);
+                }
+
+                Cv2.FindContours(workMask, out OpenCvSharp.Point[][] contours, out _, RetrievalModes.External, ContourApproximationModes.ApproxSimple);
+                double bestArea = 0;
+                double bestAngleDeg = 0;
+                bool found = false;
+
+                double minAreaRatio = hasDarkOuterBorder ? 0.12 : 0.05;
+                foreach (var contour in contours)
+                {
+                    double area = Cv2.ContourArea(contour);
+                    if (area < totalArea * minAreaRatio || area > totalArea * 0.95)
+                        continue;
+
+                    var rect = Cv2.MinAreaRect(contour);
+                    var pts = rect.Points();
+                    if (pts == null || pts.Length != 4)
+                        continue;
+
+                    float dx01 = pts[1].X - pts[0].X;
+                    float dy01 = pts[1].Y - pts[0].Y;
+                    float len01 = (float)Math.Sqrt(dx01 * dx01 + dy01 * dy01);
+
+                    float dx12 = pts[2].X - pts[1].X;
+                    float dy12 = pts[2].Y - pts[1].Y;
+                    float len12 = (float)Math.Sqrt(dx12 * dx12 + dy12 * dy12);
+
+                    float longSide = Math.Max(len01, len12);
+                    float shortSide = Math.Min(len01, len12);
+                    if (shortSide < 3f || longSide / shortSide < 1.8f)
+                        continue;
+
+                    float dx = len01 >= len12 ? dx01 : dx12;
+                    float dy = len01 >= len12 ? dy01 : dy12;
+                    if (dx < 0)
+                    {
+                        dx = -dx;
+                        dy = -dy;
+                    }
+
+                    double angleDeg = Math.Atan2(dy, dx) * (180.0 / Math.PI);
+                    if (Math.Abs(angleDeg) > 45.0)
+                        continue;
+
+                    if (area > bestArea)
+                    {
+                        bestArea = area;
+                        bestAngleDeg = angleDeg;
+                        found = true;
+                    }
+                }
+
+                return found ? (float)bestAngleDeg : 0f;
+            }
+            catch
+            {
+                return 0f;
+            }
+        }
+
+        /// <summary>
+        /// Xoay nắn thẳng ảnh biển số 1 dòng theo góc tilt (độ), mở rộng khung đích theo hình chiếu sin/cos
+        /// và dùng InterpolationFlags.Cubic + BorderTypes.Replicate (tuyệt đối không tạo tam giác đen ở góc).
+        /// </summary>
+        public static Mat DeskewSingleLinePlate(Mat bgrCrop, float angleDeg)
+        {
+            if (bgrCrop == null || bgrCrop.IsDisposed || bgrCrop.Empty())
+                return bgrCrop?.Clone() ?? new Mat();
+
+            int w = bgrCrop.Cols;
+            int h = bgrCrop.Rows;
+            double rad = Math.Abs(angleDeg) * Math.PI / 180.0;
+            double cos = Math.Cos(rad);
+            double sin = Math.Sin(rad);
+
+            int newW = Math.Clamp((int)Math.Ceiling(w * cos + h * sin), w, (int)Math.Ceiling(w * 1.45));
+            int newH = Math.Clamp((int)Math.Ceiling(w * sin + h * cos), h, (int)Math.Ceiling(h * 1.90));
+
+            var center = new OpenCvSharp.Point2f(w / 2.0f, h / 2.0f);
+            using var rotation = Cv2.GetRotationMatrix2D(center, angleDeg, 1.0);
+            rotation.Set(0, 2, rotation.At<double>(0, 2) + (newW - w) / 2.0);
+            rotation.Set(1, 2, rotation.At<double>(1, 2) + (newH - h) / 2.0);
+
+            var dst = new Mat();
+            Cv2.WarpAffine(bgrCrop, dst, rotation, new OpenCvSharp.Size(newW, newH),
+                InterpolationFlags.Cubic, BorderTypes.Replicate);
+            return dst;
+        }
+
+        /// <summary>
+        /// Dò 4 đỉnh tứ giác lồi của khung biển số (diện tích 40%..95%, tỷ lệ đích 2.6f..4.6f)
+        /// và biến đổi phối cảnh về hình chữ nhật chuẩn (192x48), cắt gọt 2px viền ngoài.
+        /// </summary>
+        public static bool TryRectifyPerspectiveQuad(Mat bgrCrop, out Mat? rectified)
+        {
+            rectified = null;
+            if (bgrCrop == null || bgrCrop.IsDisposed || bgrCrop.Empty() || bgrCrop.Cols < 32 || bgrCrop.Rows < 16)
+                return false;
+
+            try
+            {
+                int w = bgrCrop.Cols;
+                int h = bgrCrop.Rows;
+                double cropArea = (double)w * h;
+
+                using var gray = new Mat();
+                if (bgrCrop.Channels() == 1)
+                    bgrCrop.CopyTo(gray);
+                else
+                    Cv2.CvtColor(bgrCrop, gray, ColorConversionCodes.BGR2GRAY);
+
+                using var blur = new Mat();
+                Cv2.GaussianBlur(gray, blur, new OpenCvSharp.Size(3, 3), 0);
+
+                using var canny = new Mat();
+                Cv2.Canny(blur, canny, 50, 150);
+                using var kDil = Cv2.GetStructuringElement(MorphShapes.Rect, new OpenCvSharp.Size(3, 3));
+                using var cannyDil = new Mat();
+                Cv2.Dilate(canny, cannyDil, kDil);
+
+                using var adaptive = new Mat();
+                Cv2.AdaptiveThreshold(blur, adaptive, 255, AdaptiveThresholdTypes.GaussianC, ThresholdTypes.BinaryInv, 11, 2);
+
+                using var otsu = new Mat();
+                Cv2.Threshold(blur, otsu, 0, 255, ThresholdTypes.Binary | ThresholdTypes.Otsu);
+
+                Mat[] masks = { cannyDil, otsu, adaptive };
+                OpenCvSharp.Point[]? bestQuad = null;
+                double bestArea = 0;
+
+                foreach (var mask in masks)
+                {
+                    Cv2.FindContours(mask, out OpenCvSharp.Point[][] contours, out _, RetrievalModes.External, ContourApproximationModes.ApproxSimple);
+                    foreach (var contour in contours.OrderByDescending(c => Cv2.ContourArea(c)))
+                    {
+                        double area = Cv2.ContourArea(contour);
+                        if (area < cropArea * 0.40 || area > cropArea * 0.95)
+                            continue;
+
+                        double peri = Cv2.ArcLength(contour, true);
+                        OpenCvSharp.Point[]? quad = null;
+                        foreach (double eps in new[] { 0.025, 0.04, 0.055 })
+                        {
+                            var approx = Cv2.ApproxPolyDP(contour, eps * peri, true);
+                            if (approx.Length == 4 && Cv2.IsContourConvex(approx))
+                            {
+                                quad = approx;
+                                break;
+                            }
+                        }
+
+                        if (quad == null)
+                            continue;
+
+                        var ordered = OrderQuadCorners(quad);
+                        if (ordered == null)
+                            continue;
+
+                        double topW = PointDistance(ordered[0], ordered[1]);
+                        double botW = PointDistance(ordered[3], ordered[2]);
+                        double leftH = PointDistance(ordered[0], ordered[3]);
+                        double rightH = PointDistance(ordered[1], ordered[2]);
+                        double avgW = (topW + botW) * 0.5;
+                        double avgH = (leftH + rightH) * 0.5;
+                        if (avgH < 8.0 || avgW < 24.0)
+                            continue;
+
+                        double dstRatio = avgW / avgH;
+                        if (dstRatio < 2.6 || dstRatio > 4.6)
+                            continue;
+
+                        if (area > bestArea)
+                        {
+                            bestArea = area;
+                            bestQuad = ordered;
+                        }
+                    }
+
+                    if (bestQuad != null)
+                        break;
+                }
+
+                if (bestQuad == null)
+                    return false;
+
+                var srcPts = new OpenCvSharp.Point2f[]
+                {
+                    new(bestQuad[0].X, bestQuad[0].Y),
+                    new(bestQuad[1].X, bestQuad[1].Y),
+                    new(bestQuad[2].X, bestQuad[2].Y),
+                    new(bestQuad[3].X, bestQuad[3].Y)
+                };
+                const int targetW = 192;
+                const int targetH = 48;
+                var dstPts = new OpenCvSharp.Point2f[]
+                {
+                    new(0, 0),
+                    new(targetW - 1, 0),
+                    new(targetW - 1, targetH - 1),
+                    new(0, targetH - 1)
+                };
+
+                using var transform = Cv2.GetPerspectiveTransform(srcPts, dstPts);
+                using var warped = new Mat();
+                Cv2.WarpPerspective(bgrCrop, warped, transform, new OpenCvSharp.Size(targetW, targetH),
+                    InterpolationFlags.Cubic, BorderTypes.Replicate);
+
+                // Cắt gọt 2px mép ngoài cùng để tách viền khung đen khỏi chân ký tự
+                using var inner = new Mat(warped, new OpenCvSharp.Rect(2, 2, targetW - 4, targetH - 4));
+                rectified = inner.Clone();
+                return true;
+            }
+            catch
+            {
+                rectified?.Dispose();
+                rectified = null;
+                return false;
+            }
+        }
+
+        private static OpenCvSharp.Point[]? OrderQuadCorners(OpenCvSharp.Point[] quad)
+        {
+            if (quad == null || quad.Length != 4)
+                return null;
+
+            int tlIdx = 0, brIdx = 0, trIdx = 0, blIdx = 0;
+            int minSum = int.MaxValue, maxSum = int.MinValue;
+            int minDiff = int.MaxValue, maxDiff = int.MinValue;
+
+            for (int i = 0; i < 4; i++)
+            {
+                int sum = quad[i].X + quad[i].Y;
+                int diff = quad[i].Y - quad[i].X;
+                if (sum < minSum) { minSum = sum; tlIdx = i; }
+                if (sum > maxSum) { maxSum = sum; brIdx = i; }
+                if (diff < minDiff) { minDiff = diff; trIdx = i; }
+                if (diff > maxDiff) { maxDiff = diff; blIdx = i; }
+            }
+
+            if (tlIdx == trIdx || tlIdx == brIdx || tlIdx == blIdx || trIdx == brIdx || trIdx == blIdx || brIdx == blIdx)
+                return null;
+
+            return new[] { quad[tlIdx], quad[trIdx], quad[brIdx], quad[blIdx] };
+        }
+
+        private static double PointDistance(OpenCvSharp.Point a, OpenCvSharp.Point b)
+        {
+            double dx = a.X - b.X;
+            double dy = a.Y - b.Y;
+            return Math.Sqrt(dx * dx + dy * dy);
+        }
+
+        /// <summary>
+        /// Sau khi xoay nắn thẳng biển số nằm trên nền cản xe tối, loại bỏ dải đệm tối trên/dưới/trái/phải
+        /// sinh ra từ phần mở rộng sin/cos để biển số chiếm đủ chiều cao khi resize về 128x32.
+        /// Dùng hình chiếu tỷ lệ điểm sáng theo hàng/cột (miễn nhiễm với vệt kéo biên của BorderTypes.Replicate)
+        /// và chỉ kích hoạt khi có nền tối rõ rệt bao quanh dải biển 1 dòng hợp lệ (AR 2.2..5.2).
+        /// </summary>
+        private static Mat? TryCropBrightPlateSlab(Mat deskewedBgr)
+        {
+            if (deskewedBgr == null || deskewedBgr.IsDisposed || deskewedBgr.Empty() || deskewedBgr.Cols < 40 || deskewedBgr.Rows < 24)
+                return null;
+
+            try
+            {
+                using var gray = new Mat();
+                if (deskewedBgr.Channels() == 1)
+                    deskewedBgr.CopyTo(gray);
+                else
+                    Cv2.CvtColor(deskewedBgr, gray, ColorConversionCodes.BGR2GRAY);
+
+                using var otsu = new Mat();
+                Cv2.Threshold(gray, otsu, 0, 255, ThresholdTypes.Binary | ThresholdTypes.Otsu);
+
+                int w = otsu.Cols;
+                int h = otsu.Rows;
+                int rowThresh = (int)Math.Ceiling(w * 0.35);
+
+                int yTop = -1, yBot = -1;
+                for (int y = 0; y < h; y++)
+                {
+                    int bright = 0;
+                    for (int x = 0; x < w; x++)
+                    {
+                        if (otsu.At<byte>(y, x) > 0) bright++;
+                    }
+                    if (bright >= rowThresh)
+                    {
+                        if (yTop < 0) yTop = y;
+                        yBot = y;
+                    }
+                }
+                if (yTop < 0 || yBot <= yTop)
+                    return null;
+
+                int bandH = yBot - yTop + 1;
+                if (bandH < 16 || bandH >= (int)(h * 0.90))
+                    return null;
+
+                int colThresh = (int)Math.Ceiling(bandH * 0.35);
+                int xLeft = -1, xRight = -1;
+                for (int x = 0; x < w; x++)
+                {
+                    int bright = 0;
+                    for (int y = yTop; y <= yBot; y++)
+                    {
+                        if (otsu.At<byte>(y, x) > 0) bright++;
+                    }
+                    if (bright >= colThresh)
+                    {
+                        if (xLeft < 0) xLeft = x;
+                        xRight = x;
+                    }
+                }
+                if (xLeft < 0 || xRight <= xLeft)
+                    return null;
+
+                // Kiểm tra vùng bị cắt bỏ thực sự là nền tối (< 100), tránh cắt nhầm crop đã kín sáng
+                int cropW = xRight - xLeft + 1;
+                int cropH = bandH;
+                double areaRatio = ((double)cropW * cropH) / ((double)w * h);
+                if (areaRatio < 0.20 || areaRatio > 0.88)
+                    return null;
+
+                double ar = (double)cropW / Math.Max(1, cropH);
+                if (ar < 2.2 || ar > 5.2)
+                    return null;
+
+                // Đối chiếu độ sáng trung bình vùng bên trong dải biển vs vùng trên/dưới bị loại
+                double insideMean = 0, outsideMean = 0;
+                int insideCnt = 0, outsideCnt = 0;
+                for (int y = 0; y < h; y++)
+                {
+                    bool inBand = y >= yTop && y <= yBot;
+                    for (int x = xLeft; x <= xRight; x++)
+                    {
+                        byte v = gray.At<byte>(y, x);
+                        if (inBand) { insideMean += v; insideCnt++; }
+                        else { outsideMean += v; outsideCnt++; }
+                    }
+                }
+                if (insideCnt == 0 || outsideCnt == 0)
+                    return null;
+                if ((insideMean / insideCnt) - (outsideMean / outsideCnt) < 45.0)
+                    return null;
+
+                const int pad = 3;
+                int x1 = Math.Clamp(xLeft - pad, 0, w - 1);
+                int y1 = Math.Clamp(yTop - pad, 0, h - 1);
+                int x2 = Math.Clamp(xRight + 1 + pad, x1 + 1, w);
+                int y2 = Math.Clamp(yBot + 1 + pad, y1 + 1, h);
+
+                using var roi = new Mat(deskewedBgr, new OpenCvSharp.Rect(x1, y1, x2 - x1, y2 - y1));
+                return roi.Clone();
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        private (List<string> lines, float avgConfidence, string rawBackbone) RunSingleLineWithConditionalDeskewAndPerspective(
+            Mat cropImg,
+            VehicleTypeHint vehicleHint)
+        {
+            var (origLines, origConf, origRaw) = RecognizeSingleLineHypothesis(cropImg, vehicleHint);
+            return RefineSingleLineWithDeskewAndPerspective(cropImg, vehicleHint, origLines, origConf, origRaw);
+        }
+
+        private (List<string> lines, float avgConfidence, string rawBackbone) RefineSingleLineWithDeskewAndPerspective(
+            Mat cropImg,
+            VehicleTypeHint vehicleHint,
+            List<string> origLines,
+            float origConf,
+            string origRaw)
+        {
+            static bool MatchesHint(List<string> lines, string clean, string rawSrc, VehicleTypeHint hint, out bool isValid)
+            {
+                isValid = lines != null && lines.Count > 0 && PlatePostProcessor.IsValidVietnamesePlate(clean, rawSrc, hint);
+                if (!isValid || hint == VehicleTypeHint.Unknown)
+                    return isValid;
+                string expectedVeh = hint == VehicleTypeHint.CarOrTruck ? "Ô tô" : "Xe máy";
+                string detectedVeh = PlatePostProcessor.DetectVehicleType(clean, 3.0f, lines![0], hint);
+                return string.Equals(detectedVeh, expectedVeh, StringComparison.OrdinalIgnoreCase);
+            }
+
+            float tiltAngle = EstimateSingleLineTiltAngle(cropImg);
+            float absAngle = Math.Abs(tiltAngle);
+
+            // Fast-Path Guard: 0 ms OCR phát sinh cho ảnh thẳng (< 4.5°) hoặc quá nghiêng (> 22°)
+            if (absAngle < 4.5f || absAngle > 22.0f)
+                return (origLines, origConf, origRaw);
+
+            string origClean = PlatePostProcessor.ProcessRawTextsToCleanPlate(origLines, vehicleHint);
+            bool origHintOk = MatchesHint(origLines, origClean, origRaw, vehicleHint, out bool origValid);
+
+            var bestLines = origLines;
+            float bestConf = origConf;
+            string bestRaw = origRaw;
+            bool bestValid = origValid;
+            bool bestHintOk = origHintOk;
+
+            // Bước 1: Conditional Deskew Affine (Cubic + Replicate)
+            using (var deskewed = DeskewSingleLinePlate(cropImg, tiltAngle))
+            {
+                using var tightSlab = TryCropBrightPlateSlab(deskewed);
+                Mat evalDeskew = tightSlab ?? deskewed;
+                var (dLines, dConf, dRaw) = RecognizeSingleLineHypothesis(evalDeskew, vehicleHint);
+                string dClean = PlatePostProcessor.ProcessRawTextsToCleanPlate(dLines, vehicleHint);
+                bool dHintOk = MatchesHint(dLines, dClean, dRaw, vehicleHint, out bool dValid);
+
+                bool takeDeskew = false;
+                if (dHintOk && !bestHintOk)
+                    takeDeskew = true;
+                else if (dValid && !bestValid)
+                    takeDeskew = true;
+                else if (dHintOk == bestHintOk && dValid == bestValid)
+                {
+                    if (dHintOk && dValid && absAngle >= 8.0f && dConf >= bestConf - 0.01f)
+                        takeDeskew = true;
+                    else if (dConf > bestConf)
+                        takeDeskew = true;
+                }
+
+                if (takeDeskew)
+                {
+                    bestLines = dLines;
+                    bestConf = dConf;
+                    bestRaw = dRaw;
+                    bestValid = dValid;
+                    bestHintOk = dHintOk;
+                }
+            }
+
+            // Bước 2: Conditional Perspective Rectification (chỉ chạy khi |angle| >= 6° VÀ kết quả sau Bước 1 chưa hợp lệ hoặc conf < 0.93f)
+            if (absAngle >= 6.0f && (!bestValid || !bestHintOk || bestConf < 0.93f))
+            {
+                if (TryRectifyPerspectiveQuad(cropImg, out Mat? rectified) && rectified != null)
+                {
+                    using (rectified)
+                    {
+                        var (pLines, pConf, pRaw) = RecognizeSingleLineHypothesis(rectified, vehicleHint);
+                        string pClean = PlatePostProcessor.ProcessRawTextsToCleanPlate(pLines, vehicleHint);
+                        bool pHintOk = MatchesHint(pLines, pClean, pRaw, vehicleHint, out bool pValid);
+
+                        if (pValid && pHintOk && (!bestValid || !bestHintOk || pConf > bestConf))
+                        {
+                            bestLines = pLines;
+                            bestConf = pConf;
+                            bestRaw = pRaw;
+                        }
+                    }
+                }
+            }
+
+            return (bestLines, bestConf, bestRaw);
         }
 
         internal (List<string> lines, float avgConfidence, string rawBackbone) RecognizeSingleLineHypothesis(
@@ -979,38 +1463,58 @@ namespace AlprWpfApp.Services.AI
             }
 
             // Bước 3: Tinh chỉnh 2 số đuôi bằng Tail-Crop:
-            int tailX = Math.Clamp((int)(cropImg.Cols * 0.68f), 0, cropImg.Cols - 1);
-            using var tailRoi = new Mat(cropImg, new OpenCvSharp.Rect(tailX, 0, cropImg.Cols - tailX, cropImg.Rows));
-            var (tailRaw, _) = RecognizeLine(tailRoi);
-            string tailDigits = Regex.Replace(tailRaw, @"[^\d]", "");
-
-            // Nếu tail2 chưa xác định và tailRaw có dấu chấm '.', lấy 2 chữ số ngay sau dấu chấm
-            if (string.IsNullOrEmpty(tail2))
+            // Nếu full-crop đã đọc đủ 5 số, 2 số cuối không lặp (tránh ca lóa ghép số 66/00) và độ tin cậy cao (>= 0.90f),
+            // giữ nguyên 2 số đuôi từ full-crop để tránh tail-crop cắt lệch vào viền phải sinh rác (ví dụ '20H') ghi đè kết quả đúng.
+            bool hasConfidentFullTail = fullDigits.Length == 5
+                && fullDigits[3] != fullDigits[4]
+                && fullConf >= 0.90f;
+            if (string.IsNullOrEmpty(tail2) && hasConfidentFullTail)
             {
-                int dotIdx = tailRaw.IndexOf('.');
-                if (dotIdx >= 0)
-                {
-                    string afterDot = Regex.Replace(tailRaw.Substring(dotIdx + 1), @"[^\d]", "");
-                    if (afterDot.Length >= 2)
-                        tail2 = afterDot.Substring(0, 2);
-                }
+                tail2 = fullDigits.Substring(3, 2);
             }
 
-            // Nếu chưa xác định được tail2 từ dấu chấm:
-            if (string.IsNullOrEmpty(tail2) && tailDigits.Length >= 2)
+            if (string.IsNullOrEmpty(tail2))
             {
-                if (fullDigits.Length >= 5)
-                {
-                    string fullTail = fullDigits.Substring(fullDigits.Length - 2);
-                    if (fullTail[0] != fullTail[1] && tailDigits.Contains(fullTail))
-                    {
-                        tail2 = fullTail;
-                    }
-                }
+                int tailX = Math.Clamp((int)(cropImg.Cols * 0.68f), 0, cropImg.Cols - 1);
+                using var tailRoi = new Mat(cropImg, new OpenCvSharp.Rect(tailX, 0, cropImg.Cols - tailX, cropImg.Rows));
+                var (tailRaw, tailConf) = RecognizeLine(tailRoi);
+                string tailDigits = Regex.Replace(tailRaw, @"[^\d]", "");
+                bool tailHasLetters = Regex.IsMatch(tailRaw, @"[A-Za-z]");
+                bool fullTailDistinct = fullDigits.Length >= 5
+                    && fullDigits[fullDigits.Length - 2] != fullDigits[fullDigits.Length - 1];
 
-                if (string.IsNullOrEmpty(tail2))
+                // Tránh ghi đè dãy 5 số rõ ràng bằng tail-crop lẫn chữ cái rác hoặc độ tin cậy thấp hơn đáng kể
+                bool tailIsReliable = !fullTailDistinct
+                    || (!tailHasLetters && tailConf >= fullConf - 0.15f);
+
+                if (tailIsReliable)
                 {
-                    tail2 = tailDigits.Substring(0, 2);
+                    // Nếu tail2 chưa xác định và tailRaw có dấu chấm '.', lấy 2 chữ số ngay sau dấu chấm
+                    int dotIdx = tailRaw.IndexOf('.');
+                    if (dotIdx >= 0)
+                    {
+                        string afterDot = Regex.Replace(tailRaw.Substring(dotIdx + 1), @"[^\d]", "");
+                        if (afterDot.Length >= 2)
+                            tail2 = afterDot.Substring(0, 2);
+                    }
+
+                    // Nếu chưa xác định được tail2 từ dấu chấm:
+                    if (string.IsNullOrEmpty(tail2) && tailDigits.Length >= 2)
+                    {
+                        if (fullDigits.Length >= 5)
+                        {
+                            string fullTail = fullDigits.Substring(fullDigits.Length - 2);
+                            if (fullTail[0] != fullTail[1] && tailDigits.Contains(fullTail))
+                            {
+                                tail2 = fullTail;
+                            }
+                        }
+
+                        if (string.IsNullOrEmpty(tail2))
+                        {
+                            tail2 = tailDigits.Substring(0, 2);
+                        }
+                    }
                 }
             }
 

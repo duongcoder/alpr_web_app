@@ -3895,5 +3895,99 @@ namespace AlprTests
             }
         }
 
+        [Fact]
+        public void TestSingleLineConditionalDeskew_And_PerspectiveRectification()
+        {
+            string baseDir = AppDomain.CurrentDomain.BaseDirectory;
+            string yoloPath = Path.Combine(baseDir, "Models", "yolov8_plate.onnx");
+            string parseqPath = Path.Combine(baseDir, "Models", "parseq.onnx");
+            string vehiclePath = Path.Combine(baseDir, "Models", "yolo_vehicle.onnx");
+            if (!File.Exists(yoloPath)) yoloPath = Path.GetFullPath(Path.Combine(baseDir, "..", "..", "..", "..", "models", "yolov8_plate.onnx"));
+            if (!File.Exists(parseqPath)) parseqPath = Path.GetFullPath(Path.Combine(baseDir, "..", "..", "..", "..", "models", "parseq.onnx"));
+            if (!File.Exists(vehiclePath)) vehiclePath = Path.GetFullPath(Path.Combine(baseDir, "..", "..", "..", "..", "models", "yolo_vehicle.onnx"));
+
+            using var engine = new AlprPipelineEngine(yoloPath, parseqPath, vehiclePath);
+
+            // Tạo biển số 1 dòng chuẩn 15A-285.72 có viền khung đen sát chân ký tự
+            using var straightPlate = new Mat(62, 248, MatType.CV_8UC3, new Scalar(240, 240, 240));
+            Cv2.Rectangle(straightPlate, new OpenCvSharp.Rect(2, 2, 243, 57), new Scalar(20, 20, 20), 2);
+            Cv2.PutText(straightPlate, "15A-285.72", new OpenCvSharp.Point(14, 43), HersheyFonts.HersheySimplex, 1.12, new Scalar(15, 15, 15), 3);
+
+            // 1. Góc thẳng (|angle| < 4.5°): Fast-Path bỏ qua deskew và đọc chính xác
+            float straightAngle = ParseqRecognizer.EstimateSingleLineTiltAngle(straightPlate);
+            _output.WriteLine($"[Straight 15A-285.72] Angle={straightAngle:F2}°");
+            Assert.True(Math.Abs(straightAngle) < 4.5f, $"Góc thẳng vượt ngưỡng fast-path: {straightAngle:F2}°");
+            var straightRes = engine.ProcessFrame(straightPlate);
+            Assert.True(straightRes.IsSuccess);
+            Assert.Equal("15A-285.72", straightRes.PlateNumber);
+            Assert.Equal("Ô tô", straightRes.VehicleType);
+
+            // 2. Góc nghiêng +13.5° (dốc xuống phải) và -13.5° (dốc lên phải) trên nền tối mô phỏng cản xe Lexus
+            foreach (float tilt in new[] { 13.5f, -13.5f })
+            {
+                using var canvas = new Mat(126, 286, MatType.CV_8UC3, new Scalar(25, 25, 28));
+                using (var dst = new Mat(canvas, new OpenCvSharp.Rect(19, 32, straightPlate.Cols, straightPlate.Rows)))
+                {
+                    straightPlate.CopyTo(dst);
+                }
+                // Xoay canvas theo -tilt vì GetRotationMatrix2D góc âm xoay theo chiều kim đồng hồ (dốc xuống phải)
+                var center = new OpenCvSharp.Point2f(canvas.Cols / 2f, canvas.Rows / 2f);
+                using var rot = Cv2.GetRotationMatrix2D(center, -tilt, 1.0);
+                using var tilted = new Mat();
+                Cv2.WarpAffine(canvas, tilted, rot, canvas.Size(), InterpolationFlags.Cubic, BorderTypes.Constant, new Scalar(25, 25, 28));
+
+                float measured = ParseqRecognizer.EstimateSingleLineTiltAngle(tilted);
+                _output.WriteLine($"[Tilted {tilt:+0.0;-0.0}°] Measured={measured:+0.00;-0.00}°");
+                Assert.InRange(Math.Abs(measured), 9.0f, 18.0f);
+                Assert.Equal(Math.Sign(tilt), Math.Sign(measured));
+
+                // Kiểm tra BorderTypes.Replicate không tạo góc đen 0,0,0 khi nắn thẳng
+                using var deskewed = ParseqRecognizer.DeskewSingleLinePlate(tilted, measured);
+                Assert.True(deskewed.At<Vec3b>(0, 0).Item0 >= 15);
+
+                var resTilted = engine.ProcessFrame(tilted);
+                _output.WriteLine($"[Tilted {tilt:+0.0;-0.0}° E2E] Success={resTilted.IsSuccess}, Plate={resTilted.PlateNumber}, Veh={resTilted.VehicleType}, RawConf={resTilted.RawConfidence:F3}, Ms={resTilted.TotalProcessingMs:F1}");
+                Assert.True(resTilted.IsSuccess);
+                Assert.Equal("15A-285.72", resTilted.PlateNumber);
+                Assert.NotEqual("15A-285.22", resTilted.PlateNumber);
+                Assert.Equal("Ô tô", resTilted.VehicleType);
+            }
+
+            // 3. Phối cảnh 4 góc bị xiên (~15° hình thang xiên): TryRectifyPerspectiveQuad kéo phẳng 188x44 và đọc đúng 15A-285.72
+            using (var perspCanvas = new Mat(128, 300, MatType.CV_8UC3, new Scalar(22, 22, 24)))
+            {
+                var srcPts = new OpenCvSharp.Point2f[]
+                {
+                    new(0, 0),
+                    new(straightPlate.Cols - 1, 0),
+                    new(straightPlate.Cols - 1, straightPlate.Rows - 1),
+                    new(0, straightPlate.Rows - 1)
+                };
+                var dstPts = new OpenCvSharp.Point2f[]
+                {
+                    new(28, 18),
+                    new(268, 48),
+                    new(258, 108),
+                    new(22, 82)
+                };
+                using var M = Cv2.GetPerspectiveTransform(srcPts, dstPts);
+                Cv2.WarpPerspective(straightPlate, perspCanvas, M, perspCanvas.Size(),
+                    InterpolationFlags.Cubic, BorderTypes.Constant, new Scalar(22, 22, 24));
+
+                bool gotQuad = ParseqRecognizer.TryRectifyPerspectiveQuad(perspCanvas, out Mat? rectified);
+                Assert.True(gotQuad && rectified != null);
+                using (rectified!)
+                {
+                    Assert.Equal(188, rectified.Cols);
+                    Assert.Equal(44, rectified.Rows);
+                    var rectRes = engine.ProcessFrame(rectified);
+                    _output.WriteLine($"[Perspective Rectified] Size={rectified.Cols}x{rectified.Rows}, Plate={rectRes.PlateNumber}, RawConf={rectRes.RawConfidence:F3}");
+                    Assert.True(rectRes.IsSuccess);
+                    Assert.Equal("15A-285.72", rectRes.PlateNumber);
+                    Assert.NotEqual("15A-285.22", rectRes.PlateNumber);
+                }
+            }
+        }
+
     }
 }
